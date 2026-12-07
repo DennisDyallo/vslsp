@@ -1071,6 +1071,20 @@ describe("TypeScript daemon via MCP (push mode)", () => {
         arguments: { file: cleanFile, content: original, port: DAEMON_PORT, settle_ms: 1500 },
       });
       expect((await daemonDiagnostics(cleanFile)).summary.errors).toBe(0);
+
+      // Dry run through the daemon transaction (push mode: settle-based)
+      const verify = parseToolResult(await client.callTool({
+        name: "verify_changes",
+        arguments: {
+          changes: [{ file: cleanFile, content: original + "\nconst nope: string = 42;\n" }],
+          port: DAEMON_PORT,
+          settle_ms: 1500,
+          timeout_ms: 20000,
+        },
+      }));
+      expect(verify.reverted).toBe(true);
+      expect(verify.summary.errors).toBeGreaterThan(0);
+      expect(readFileSync(cleanFile, "utf8")).toBe(original);
     } finally {
       await client.callTool({ name: "stop_daemon", arguments: { port: DAEMON_PORT } });
     }

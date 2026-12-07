@@ -171,7 +171,8 @@ console.log("  ✓ Pushed main");
 // ── 4c. Tag and push ───────────────────────────────────────────────────────
 
 console.log(`\n→ Tagging v${version}...`);
-run("git", ["tag", `v${version}`], { failMessage: `git tag v${version} failed` });
+// Annotated with a message: works with tag.gpgsign (no editor prompt)
+run("git", ["tag", "-a", `v${version}`, "-m", `v${version}`], { failMessage: `git tag v${version} failed` });
 runPassthrough("git", ["push", "origin", `v${version}`], { failMessage: "git push tag failed" });
 console.log(`  ✓ Tagged and pushed v${version} → CI release job triggered`);
 
