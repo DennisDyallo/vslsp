@@ -80,6 +80,15 @@ describe("diagnosticToEntry", () => {
     expect(entry.message).toBe("Use `string` here.");
   });
 
+  test.each([null, undefined])("uses an empty string for a %p diagnostic message", (message) => {
+    const diagnostic = JSON.parse(JSON.stringify({
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },
+      message,
+    }));
+
+    expect(diagnosticToEntry(diagnostic).message).toBe("");
+  });
+
   test("handles diagnostic with object-shaped code", () => {
     const entry = diagnosticToEntry({
       range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },

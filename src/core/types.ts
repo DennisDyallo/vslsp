@@ -121,13 +121,14 @@ export function diagnosticToEntry(diag: Diagnostic): DiagnosticEntry {
       code = diag.code;
     }
   }
+  const message = diag.message;
   return {
     severity: severityToString(diag.severity),
     line: diag.range.start.line + 1,
     column: diag.range.start.character + 1,
     endLine: diag.range.end.line + 1,
     endColumn: diag.range.end.character + 1,
-    message: typeof diag.message === "string" ? diag.message : diag.message.value,
+    message: typeof message === "string" ? message : (message?.value ?? ""),
     code,
     source: diag.source,
   };
