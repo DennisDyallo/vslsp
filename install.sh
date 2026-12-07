@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# vslsp installer - Downloads compiled binary and OmniSharp
+# vslsp installer - Downloads compiled binaries and sets up the C# language server
 
 REPO="DennisDyallo/vslsp"
-OMNISHARP_VERSION="v1.39.11"
 INSTALL_DIR="$HOME/.local/share/vslsp"
 BIN_DIR="$HOME/.local/bin"
 
@@ -129,39 +128,26 @@ download_vslsp_mcp() {
     info "vslsp-mcp binary installed to $INSTALL_DIR/vslsp-mcp"
 }
 
-# Download OmniSharp
-download_omnisharp() {
-    local platform="$1"
-    local omnisharp_dir="$INSTALL_DIR/omnisharp"
-    local archive_name
-    local os_part arch_part
+# Install Microsoft's Roslyn language server (dotnet global tool) for C# diagnostics
+install_csharp_language_server() {
+    # OmniSharp was used before v2.0 — remove the stale copy
+    if [[ -d "$INSTALL_DIR/omnisharp" ]]; then
+        info "Removing legacy OmniSharp install ($INSTALL_DIR/omnisharp)..."
+        rm -rf "$INSTALL_DIR/omnisharp"
+    fi
 
-    # Parse platform
-    os_part="${platform%-*}"
-    arch_part="${platform#*-}"
+    if command -v roslyn-language-server &> /dev/null || [[ -x "$HOME/.dotnet/tools/roslyn-language-server" ]]; then
+        info "roslyn-language-server already installed (update: dotnet tool update --global roslyn-language-server --prerelease)"
+        return
+    fi
 
-    # Map to OmniSharp naming
-    case "$os_part" in
-        darwin) os_part="osx" ;;
-    esac
-
-    archive_name="omnisharp-${os_part}-${arch_part}-net6.0.tar.gz"
-    local url="https://github.com/OmniSharp/omnisharp-roslyn/releases/download/${OMNISHARP_VERSION}/${archive_name}"
-
-    info "Downloading OmniSharp ${OMNISHARP_VERSION}..."
-    mkdir -p "$omnisharp_dir"
-
-    local tmp_archive
-    tmp_archive="$(mktemp)"
-    download "$url" "$tmp_archive"
-
-    info "Extracting OmniSharp..."
-    tar -xzf "$tmp_archive" -C "$omnisharp_dir"
-    rm -f "$tmp_archive"
-
-    chmod +x "$omnisharp_dir/OmniSharp"
-    [[ "$(uname -s)" == "Darwin" ]] && macos_sign "$omnisharp_dir/OmniSharp"
-    info "OmniSharp installed to $omnisharp_dir/OmniSharp"
+    info "Installing roslyn-language-server (dotnet global tool)..."
+    if dotnet tool install --global roslyn-language-server --prerelease; then
+        info "roslyn-language-server installed to ~/.dotnet/tools"
+    else
+        warn "Could not install roslyn-language-server. C# diagnostics need it:"
+        warn "  dotnet tool install --global roslyn-language-server --prerelease"
+    fi
 }
 
 # Download CSharpMapper
@@ -211,7 +197,7 @@ download_ts_mapper() {
 select_mappers_interactive() {
     echo ""
     echo "Which code mappers would you like to install?"
-    echo "  [1] C# / Roslyn     (CSharpMapper + OmniSharp)  [default]"
+    echo "  [1] C# / Roslyn     (CSharpMapper + roslyn-language-server)  [default]"
     echo "  [2] Rust / syn      (RustMapper)"
     echo "  [3] TypeScript      (TSMapper)"
     echo ""
@@ -294,6 +280,15 @@ PYEOF
     else
         warn "python3 not found — skipping MCP registration. Add vslsp manually to ~/.claude.json mcpServers."
     fi
+
+    # OpenCode: configs are often JSONC or managed elsewhere, so print the entry instead of rewriting it
+    local opencode_dir="$HOME/.config/opencode"
+    if [[ -d "$opencode_dir" ]] && ! grep -qs '"vslsp"' "$opencode_dir"/opencode.json "$opencode_dir"/opencode.jsonc; then
+        info "OpenCode detected. Add this under \"mcp\" in $opencode_dir/opencode.json(c):"
+        echo ""
+        echo "    \"vslsp\": { \"type\": \"local\", \"command\": [\"$BIN_DIR/vslsp-mcp\"], \"enabled\": true }"
+        echo ""
+    fi
 }
 
 # Install vslsp as a Claude Code custom slash command (/vslsp)
@@ -370,7 +365,7 @@ main() {
     [[ "$MAPPERS" == *"csharp"* ]] && check_dotnet "required"
 
     if [[ "$MAPPERS" == *"csharp"* ]]; then
-        download_omnisharp "$platform"
+        install_csharp_language_server
         download_csharp_mapper "$platform" "$version"
     fi
     [[ "$MAPPERS" == *"rust"*        ]] && download_rust_mapper "$platform" "$version"

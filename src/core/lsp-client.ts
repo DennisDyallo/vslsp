@@ -1,11 +1,13 @@
 import { spawn, type ChildProcess } from "child_process";
 import {
+  CancellationTokenSource,
   createMessageConnection,
   StreamMessageReader,
   StreamMessageWriter,
   type MessageConnection,
 } from "vscode-jsonrpc/node";
 import {
+  type Diagnostic,
   type InitializeParams,
   type PublishDiagnosticsParams,
 } from "vscode-languageserver-protocol";
@@ -14,11 +16,54 @@ import { resolveLanguageId } from "./language";
 import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
 
+/** A dynamically registered pull-diagnostics provider (LSP 3.17 textDocument/diagnostic). */
+export interface DiagnosticRegistration {
+  identifier?: string;
+  workspaceDiagnostics: boolean;
+}
+
+/** One entry of a workspace/diagnostic response. */
+export interface WorkspaceDiagnosticItem {
+  uri: string;
+  kind: "full" | "unchanged";
+  resultId?: string;
+  items: Diagnostic[];
+}
+
+interface OpenDocument {
+  version: number;
+  text: string;
+}
+
+const TEXT_DOCUMENT_SYNC_FULL = 1;
+
+function toFileUri(uriOrPath: string): string {
+  return uriOrPath.startsWith("file://") ? uriOrPath : `file://${uriOrPath}`;
+}
+
+function toPath(uriOrPath: string): string {
+  return uriOrPath.startsWith("file://") ? fileURLToPath(uriOrPath) : uriOrPath;
+}
+
+/** Range covering the whole of `text`, in LSP (UTF-16) coordinates. */
+export function fullDocumentRange(text: string) {
+  const lines = text.split("\n");
+  const last = lines[lines.length - 1] ?? "";
+  return {
+    start: { line: 0, character: 0 },
+    end: { line: lines.length - 1, character: last.length },
+  };
+}
+
 export class LSPClient {
   private process: ChildProcess | null = null;
   private connection: MessageConnection | null = null;
   private diagnosticsHandler: ((params: PublishDiagnosticsParams) => void) | null = null;
-  private openDocuments: Map<string, number> = new Map(); // uri -> version
+  private documents: Map<string, OpenDocument> = new Map();
+  private registrations: Map<string, { method: string; registerOptions: any }> = new Map();
+  private notificationHandlers: Map<string, Array<(params: any) => void>> = new Map();
+  private refreshHandler: (() => void) | null = null;
+  private changeSyncKind: number = TEXT_DOCUMENT_SYNC_FULL;
   private _isReady: boolean = false;
   private readyPromise: Promise<void> | null = null;
   private readyResolve: (() => void) | null = null;
@@ -86,11 +131,7 @@ export class LSPClient {
       new StreamMessageWriter(this.process.stdin)
     );
 
-    // Register diagnostics handler before starting
-    this.connection.onNotification("textDocument/publishDiagnostics", (params: PublishDiagnosticsParams) => {
-      this.diagnosticsHandler?.(params);
-    });
-
+    this.registerServerHandlers(this.connection);
     this.connection.listen();
 
     // Race initialize() against spawn error — if the LSP server fails to start,
@@ -104,6 +145,40 @@ export class LSPClient {
     spawnFailed.catch(() => {});
   }
 
+  /** Handlers for server→client traffic. Unanswered server requests stall some servers (Roslyn). */
+  private registerServerHandlers(connection: MessageConnection): void {
+    connection.onNotification("textDocument/publishDiagnostics", (params: PublishDiagnosticsParams) => {
+      this.diagnosticsHandler?.(params);
+    });
+
+    connection.onRequest("client/registerCapability", (params: any) => {
+      for (const r of params?.registrations ?? []) {
+        this.registrations.set(r.id, { method: r.method, registerOptions: r.registerOptions ?? {} });
+      }
+      return null;
+    });
+    connection.onRequest("client/unregisterCapability", (params: any) => {
+      for (const r of params?.unregisterations ?? params?.unregistrations ?? []) {
+        this.registrations.delete(r.id);
+      }
+      return null;
+    });
+    connection.onRequest("workspace/configuration", (params: any) =>
+      (params?.items ?? []).map((item: any) => this.options.configuration?.(item.section ?? "") ?? null)
+    );
+    connection.onRequest("workspace/diagnostic/refresh", () => {
+      this.refreshHandler?.();
+      return null;
+    });
+    connection.onRequest("window/workDoneProgress/create", () => null);
+    // Anything else (custom server requests, e.g. Roslyn's razor/* or _roslyn_*) gets a null reply.
+    connection.onRequest((_method: string) => null);
+
+    connection.onNotification((method: string, params: any) => {
+      for (const handler of this.notificationHandlers.get(method) ?? []) handler(params);
+    });
+  }
+
   markReady(): void {
     this._isReady = true;
     this.readyResolve?.();
@@ -112,6 +187,7 @@ export class LSPClient {
   private async initialize(): Promise<void> {
     if (!this.connection) throw new Error("Connection not established");
 
+    const pull = this.options.diagnosticsMode === "pull";
     const initParams: InitializeParams = {
       processId: process.pid,
       rootUri: this.options.rootUri,
@@ -124,18 +200,24 @@ export class LSPClient {
             codeDescriptionSupport: true,
             dataSupport: true,
           },
+          synchronization: { didSave: true, dynamicRegistration: false },
+          ...(pull ? { diagnostic: { dynamicRegistration: true, relatedDocumentSupport: false } } : {}),
         },
         workspace: {
           workspaceFolders: true,
+          ...(pull ? { configuration: true, diagnostic: { refreshSupport: true } } : {}),
         },
+        ...(pull ? { window: { workDoneProgress: true } } : {}),
       },
-      workspaceFolders: null,
+      workspaceFolders: pull ? [{ uri: this.options.rootUri, name: "root" }] : null,
       ...(this.options.initializationOptions
         ? { initializationOptions: this.options.initializationOptions }
         : {}),
     };
 
-    await this.connection.sendRequest("initialize", initParams);
+    const result: any = await this.connection.sendRequest("initialize", initParams);
+    const sync = result?.capabilities?.textDocumentSync;
+    this.changeSyncKind = typeof sync === "number" ? sync : (sync?.change ?? TEXT_DOCUMENT_SYNC_FULL);
     await this.connection.sendNotification("initialized", {});
   }
 
@@ -143,21 +225,51 @@ export class LSPClient {
     this.diagnosticsHandler = handler;
   }
 
+  /** Subscribe to an arbitrary server notification (e.g. workspace/projectInitializationComplete). */
+  onServerNotification(method: string, handler: (params: any) => void): void {
+    const handlers = this.notificationHandlers.get(method) ?? [];
+    handlers.push(handler);
+    this.notificationHandlers.set(method, handlers);
+  }
+
+  /** Called when the server asks the client to re-pull diagnostics. */
+  onDiagnosticRefresh(handler: () => void): void {
+    this.refreshHandler = handler;
+  }
+
+  async sendNotification(method: string, params: unknown): Promise<void> {
+    if (!this.connection) throw new Error("Connection not established");
+    await this.connection.sendNotification(method, params);
+  }
+
+  getDiagnosticRegistrations(): DiagnosticRegistration[] {
+    return Array.from(this.registrations.values())
+      .filter((r) => r.method === "textDocument/diagnostic")
+      .map((r) => ({
+        identifier: r.registerOptions.identifier,
+        workspaceDiagnostics: r.registerOptions.workspaceDiagnostics === true,
+      }));
+  }
+
+  isOpen(uri: string): boolean {
+    return this.documents.has(toFileUri(uri));
+  }
+
+  openUris(): string[] {
+    return Array.from(this.documents.keys());
+  }
+
   // Text document sync methods for daemon mode
   async didOpen(uri: string, content?: string): Promise<void> {
     if (!this.connection) throw new Error("Connection not established");
 
-    const fileUri = uri.startsWith("file://") ? uri : `file://${uri}`;
-    if (this.openDocuments.has(fileUri)) return; // Already open
+    const fileUri = toFileUri(uri);
+    if (this.documents.has(fileUri)) return; // Already open
 
-    let text = content;
-    if (!text) {
-      const path = uri.startsWith("file://") ? fileURLToPath(uri) : uri;
-      text = readFileSync(path, "utf-8");
-    }
+    const text = content ?? readFileSync(toPath(uri), "utf-8");
 
     console.error(`[LSP] didOpen: ${fileUri} (${text.length} chars)`);
-    this.openDocuments.set(fileUri, 1);
+    this.documents.set(fileUri, { version: 1, text });
     await this.connection.sendNotification("textDocument/didOpen", {
       textDocument: {
         uri: fileUri,
@@ -171,35 +283,34 @@ export class LSPClient {
   async didChange(uri: string, content: string): Promise<void> {
     if (!this.connection) throw new Error("Connection not established");
 
-    const fileUri = uri.startsWith("file://") ? uri : `file://${uri}`;
+    const fileUri = toFileUri(uri);
 
-    // Auto-open if not already open
-    if (!this.openDocuments.has(fileUri)) {
+    // Auto-open if not already open, then send the change on top
+    if (!this.documents.has(fileUri)) {
       await this.didOpen(uri, content);
-      // Now send didChange with updated content
     }
 
-    const version = (this.openDocuments.get(fileUri) || 0) + 1;
-    this.openDocuments.set(fileUri, version);
+    const doc = this.documents.get(fileUri)!;
+    const version = doc.version + 1;
+    // Servers that only accept incremental sync (Roslyn) reject range-less changes,
+    // so replace the whole document via an explicit range when the server is incremental.
+    const change = this.changeSyncKind === TEXT_DOCUMENT_SYNC_FULL
+      ? { text: content }
+      : { range: fullDocumentRange(doc.text), text: content };
+    this.documents.set(fileUri, { version, text: content });
 
     console.error(`[LSP] didChange: ${fileUri} v${version} (${content.length} chars)`);
     await this.connection.sendNotification("textDocument/didChange", {
-      textDocument: {
-        uri: fileUri,
-        version,
-      },
-      contentChanges: [{ text: content }],
+      textDocument: { uri: fileUri, version },
+      contentChanges: [change],
     });
   }
 
   async didSave(uri: string): Promise<void> {
     if (!this.connection) throw new Error("Connection not established");
 
-    const fileUri = uri.startsWith("file://") ? uri : `file://${uri}`;
-
-    // Read fresh content from disk
-    const path = uri.startsWith("file://") ? fileURLToPath(uri) : uri;
-    const text = readFileSync(path, "utf-8");
+    const fileUri = toFileUri(uri);
+    const text = readFileSync(toPath(uri), "utf-8");
 
     // Delegate to didChange — handles didOpen if needed + sends content update
     await this.didChange(uri, text);
@@ -213,13 +324,52 @@ export class LSPClient {
   async didClose(uri: string): Promise<void> {
     if (!this.connection) throw new Error("Connection not established");
 
-    const fileUri = uri.startsWith("file://") ? uri : `file://${uri}`;
-    if (!this.openDocuments.has(fileUri)) return;
+    const fileUri = toFileUri(uri);
+    if (!this.documents.has(fileUri)) return;
 
-    this.openDocuments.delete(fileUri);
+    this.documents.delete(fileUri);
     await this.connection.sendNotification("textDocument/didClose", {
       textDocument: { uri: fileUri },
     });
+  }
+
+  /** Pull diagnostics for one document (LSP 3.17). Opens the document from disk if needed. */
+  async pullDocumentDiagnostics(uri: string, identifier?: string): Promise<Diagnostic[]> {
+    if (!this.connection) throw new Error("Connection not established");
+    const fileUri = toFileUri(uri);
+    await this.didOpen(fileUri);
+    const report: any = await this.connection.sendRequest("textDocument/diagnostic", {
+      textDocument: { uri: fileUri },
+      ...(identifier ? { identifier } : {}),
+    });
+    return report?.kind === "full" ? (report.items ?? []) : [];
+  }
+
+  /** Pull diagnostics for the whole workspace (LSP 3.17). */
+  async pullWorkspaceDiagnostics(
+    identifier: string | undefined,
+    previousResultIds: Array<{ uri: string; value: string }>,
+    timeoutMs: number,
+  ): Promise<WorkspaceDiagnosticItem[]> {
+    if (!this.connection) throw new Error("Connection not established");
+    const cts = new CancellationTokenSource();
+    const timer = setTimeout(() => cts.cancel(), timeoutMs);
+    try {
+      const report: any = await this.connection.sendRequest(
+        "workspace/diagnostic",
+        { ...(identifier ? { identifier } : {}), previousResultIds },
+        cts.token,
+      );
+      return (report?.items ?? []).map((item: any) => ({
+        uri: item.uri,
+        kind: item.kind === "unchanged" ? "unchanged" : "full",
+        resultId: item.resultId,
+        items: item.items ?? [],
+      }));
+    } finally {
+      clearTimeout(timer);
+      cts.dispose();
+    }
   }
 
   async workspaceSymbol(query: string): Promise<any[]> {
@@ -230,7 +380,7 @@ export class LSPClient {
 
   async references(uri: string, line: number, column: number): Promise<any[]> {
     if (!this.connection) throw new Error("Connection not established");
-    const fileUri = uri.startsWith("file://") ? uri : `file://${uri}`;
+    const fileUri = toFileUri(uri);
 
     // LSP server requires the document to be open for references
     await this.didOpen(fileUri);

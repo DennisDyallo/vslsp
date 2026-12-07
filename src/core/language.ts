@@ -1,6 +1,7 @@
 import { execSync } from "child_process";
+import { tmpdir } from "os";
 import { basename, dirname, join } from "path";
-import { DEFAULT_OMNISHARP, DEFAULT_PORT, DEFAULT_TS_PORT, DEFAULT_RUST_PORT } from "./defaults";
+import { resolveCSharpLanguageServer, DEFAULT_PORT, DEFAULT_TS_PORT, DEFAULT_RUST_PORT } from "./defaults";
 
 export type DaemonLanguage = "csharp" | "typescript" | "rust";
 
@@ -13,26 +14,63 @@ export interface LanguageConfig {
   watchExtensions: string[];
   manifestValidator: (path: string) => void;
   defaultPort: number;
+  /** Push mode only: minimum wait, then quiet period without new diagnostics, before ready. */
   minWaitMs: number;
   quietPeriodMs: number;
   initializationOptions?: (manifestPath: string) => object;
+  /** "pull" = LSP 3.17 pull diagnostics driven by vslsp; "push" = server publishes on its own. */
+  diagnosticsMode: "push" | "pull";
+  pull?: { documentIdentifiers: string[]; workspaceIdentifiers: string[] };
+  /** Server notification that signals the workspace finished loading (replaces quiet-period guessing). */
+  readyNotification?: string;
+  /** Notification sent after `initialized` to tell the server what to load. */
+  openNotification?: (manifestPath: string) => { method: string; params: unknown };
+  /** Answers workspace/configuration requests by section name. */
+  configuration?: (section: string) => unknown;
+}
+
+/** Solution files Roslyn can open. */
+export function isSolutionFile(path: string): boolean {
+  return path.endsWith(".sln") || path.endsWith(".slnx");
 }
 
 const CSHARP_CONFIG: LanguageConfig = {
   language: "csharp",
   languageId: "csharp",
-  resolveServerBinary: () => DEFAULT_OMNISHARP,
-  serverArgs: (manifestPath) => ["-lsp", "-s", manifestPath],
+  resolveServerBinary: resolveCSharpLanguageServer,
+  serverArgs: () => [
+    "--stdio",
+    "--logLevel", "Warning",
+    "--extensionLogDirectory", join(tmpdir(), "vslsp-roslyn-logs"),
+    // Server exits when this process does — no orphaned language servers.
+    "--clientProcessId", String(process.pid),
+  ],
   rootUri: (manifestPath) => `file://${dirname(manifestPath)}`,
   watchExtensions: [".cs"],
   manifestValidator: (path) => {
-    if (!path.endsWith(".sln")) {
-      throw new Error(`C# daemon requires a .sln file, got: ${path}`);
+    if (!isSolutionFile(path)) {
+      throw new Error(`C# daemon requires a .sln or .slnx file, got: ${path}`);
     }
   },
   defaultPort: DEFAULT_PORT,
-  minWaitMs: 10000,
-  quietPeriodMs: 3000,
+  minWaitMs: 0,
+  quietPeriodMs: 0,
+  diagnosticsMode: "pull",
+  pull: {
+    // Compiler diagnostics only; analyzer (IDE/style) providers are slow and noisy.
+    documentIdentifiers: ["syntax", "DocumentCompilerSemantic"],
+    workspaceIdentifiers: ["WorkspaceDocumentsAndProject"],
+  },
+  readyNotification: "workspace/projectInitializationComplete",
+  openNotification: (manifestPath) => ({
+    method: "solution/open",
+    params: { solution: `file://${manifestPath}` },
+  }),
+  configuration: (section) => {
+    if (section.endsWith("dotnet_compiler_diagnostics_scope")) return "fullSolution";
+    if (section.endsWith("dotnet_analyzer_diagnostics_scope")) return "none";
+    return null;
+  },
 };
 
 const TYPESCRIPT_CONFIG: LanguageConfig = {
@@ -59,6 +97,7 @@ const TYPESCRIPT_CONFIG: LanguageConfig = {
   minWaitMs: 5000,
   quietPeriodMs: 2000,
   initializationOptions: () => ({ tsserver: {} }),
+  diagnosticsMode: "push",
 };
 
 const RUST_CONFIG: LanguageConfig = {
@@ -84,6 +123,7 @@ const RUST_CONFIG: LanguageConfig = {
   defaultPort: DEFAULT_RUST_PORT,
   minWaitMs: 8000,
   quietPeriodMs: 3000,
+  diagnosticsMode: "push",
 };
 
 const LANGUAGE_CONFIGS: Record<DaemonLanguage, LanguageConfig> = {
@@ -95,12 +135,12 @@ const LANGUAGE_CONFIGS: Record<DaemonLanguage, LanguageConfig> = {
 /** Detect language from manifest file path. */
 export function detectLanguage(manifestPath: string): DaemonLanguage {
   const name = basename(manifestPath);
-  if (name.endsWith(".sln")) return "csharp";
+  if (isSolutionFile(name)) return "csharp";
   if (name === "tsconfig.json") return "typescript";
   if (name === "Cargo.toml") return "rust";
   throw new Error(
     `Cannot detect language from manifest path: ${manifestPath}. ` +
-    `Expected a .sln, tsconfig.json, or Cargo.toml file.`
+    `Expected a .sln/.slnx, tsconfig.json, or Cargo.toml file.`
   );
 }
 

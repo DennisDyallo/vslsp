@@ -3,10 +3,10 @@ import { DiagnosticsCollector } from "./src/diagnostics/collector";
 import { serve } from "./src/diagnostics/daemon";
 import { query, status, notify } from "./src/diagnostics/client";
 import { map } from "./src/code-mapping/mapper";
-import { DEFAULT_PORT, DEFAULT_OMNISHARP, DEFAULT_CSHARP_MAPPER } from "./src/core/defaults";
+import { DEFAULT_PORT, DEFAULT_CSHARP_MAPPER } from "./src/core/defaults";
 import { getMapper } from "./src/code-mapping/registry";
 import { setLogLevel } from "./src/core/logger";
-import { detectLanguage, getLanguageConfig } from "./src/core/language";
+import { detectLanguage, getLanguageConfig, isSolutionFile } from "./src/core/language";
 import { existsSync, mkdirSync, rmSync } from "fs";
 import { join, resolve } from "path";
 
@@ -17,8 +17,8 @@ const HELP = `
 vslsp - Multi-Language LSP Diagnostics Tool
 
 USAGE:
-  # One-shot mode (C# only, backward compatible)
-  vslsp --solution <path.sln> [options]
+  # One-shot mode (C# only)
+  vslsp --solution <path.sln|path.slnx> [options]
 
   # Daemon mode (C#, TypeScript, Rust)
   vslsp serve --solution <path.sln> [--port 7850]
@@ -49,14 +49,17 @@ COMMANDS:
   --version             Print installed version and exit
 
 OPTIONS (one-shot mode):
-  --solution <path>     Path to .sln file (required)
-  --timeout <ms>        Maximum wait time (default: 60000)
-  --quiet-period <ms>   Wait after last diagnostic (default: 5000)
+  --solution <path>     Path to .sln/.slnx file (required)
+  --timeout <ms>        Maximum wait for load + analysis (default: 300000)
   --format <type>       Output: compact | pretty (default: compact)
-  --omnisharp <path>    OmniSharp binary path
+
+C# LANGUAGE SERVER:
+  Uses Microsoft's Roslyn language server (roslyn-language-server).
+  Install: dotnet tool install --global roslyn-language-server --prerelease
+  Override the binary with VSLSP_CSHARP_LS=/path/to/server
 
 OPTIONS (daemon mode):
-  --solution <path>     Path to .sln file (C#, default port 7850)
+  --solution <path>     Path to .sln/.slnx file (C#, default port 7850)
   --project <path>      Path to tsconfig.json (TypeScript, default port 7851)
   --manifest <path>     Path to Cargo.toml (Rust, default port 7852)
   --port <number>       HTTP port (overrides language default)
@@ -108,9 +111,7 @@ interface CLIArgs {
   manifest: string;
   project: string;
   timeout: number;
-  quietPeriod: number;
   format: string;
-  omnisharpPath: string;
   codeMapperPath: string;
   language: string;
   port: number;
@@ -129,10 +130,8 @@ function parseArgs(): CLIArgs {
     solution: "",
     manifest: "",
     project: "",
-    timeout: 60000,
-    quietPeriod: 5000,
+    timeout: 300000,
     format: "compact",
-    omnisharpPath: DEFAULT_OMNISHARP,
     codeMapperPath: DEFAULT_CSHARP_MAPPER,
     language: "",
     port: DEFAULT_PORT,
@@ -179,20 +178,12 @@ function parseArgs(): CLIArgs {
         break;
       case "--timeout":
       case "-t":
-        result.timeout = parseInt(nextArg || "60000", 10);
-        i++;
-        break;
-      case "--quiet-period":
-        result.quietPeriod = parseInt(nextArg || "5000", 10);
+        result.timeout = parseInt(nextArg || "300000", 10);
         i++;
         break;
       case "--format":
       case "-f":
         result.format = nextArg || "compact";
-        i++;
-        break;
-      case "--omnisharp":
-        result.omnisharpPath = nextArg || DEFAULT_OMNISHARP;
         i++;
         break;
       case "--port":
@@ -325,24 +316,11 @@ async function runOneShot(args: CLIArgs): Promise<void> {
     error(`Solution file not found: ${solutionPath}`);
   }
 
-  if (!solutionPath.endsWith(".sln")) {
-    error("Solution path must be a .sln file");
+  if (!isSolutionFile(solutionPath)) {
+    error("Solution path must be a .sln or .slnx file");
   }
 
-  const omnisharpPath = resolve(args.omnisharpPath);
-  if (!existsSync(omnisharpPath) && !existsSync(omnisharpPath + ".exe")) {
-    error(
-      `OmniSharp binary not found at: ${omnisharpPath}\n` +
-      "Run 'bun run scripts/download-omnisharp.ts' to download it."
-    );
-  }
-
-  const collector = new DiagnosticsCollector({
-    solutionPath,
-    omnisharpPath,
-    timeout: args.timeout,
-    quietPeriod: args.quietPeriod,
-  });
+  const collector = new DiagnosticsCollector({ solutionPath, timeout: args.timeout });
 
   try {
     const result = await collector.collect();

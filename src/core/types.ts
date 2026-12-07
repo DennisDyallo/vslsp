@@ -33,14 +33,16 @@ export interface DiagnosticsResult {
 }
 
 export interface LSPClientOptions {
-  manifestPath: string;      // was solutionPath — .sln, Cargo.toml, or tsconfig.json
-  serverBinary: string;      // was omnisharpPath — absolute path to LSP server binary
+  manifestPath: string;      // .sln/.slnx, Cargo.toml, or tsconfig.json
+  serverBinary: string;      // absolute path to LSP server binary
   serverArgs: string[];      // arguments to pass to the LSP server
   languageId: "csharp" | "typescript" | "rust";  // daemon language — maps to LSP languageId via resolveLanguageId()
   rootUri: string;           // pre-computed file:// URI for workspace root
   timeout: number;
   quietPeriod: number;       // ms to wait after last diagnostic before considering scan complete
   initializationOptions?: object; // LSP initializationOptions (e.g. tsserver config)
+  diagnosticsMode?: "push" | "pull"; // pull = LSP 3.17 textDocument/diagnostic (Roslyn); default push
+  configuration?: (section: string) => unknown; // answers workspace/configuration requests
 }
 
 export function severityToString(severity: DiagnosticSeverity | undefined): DiagnosticEntry["severity"] {

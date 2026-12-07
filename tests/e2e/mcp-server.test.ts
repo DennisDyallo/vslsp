@@ -11,13 +11,24 @@ import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { resolve, join } from "path";
-import { mkdirSync, writeFileSync, rmSync, existsSync } from "fs";
-import { DEFAULT_TS_MAPPER, DEFAULT_RUST_MAPPER } from "../../src/core/defaults";
+import { mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, chmodSync } from "fs";
+import { tmpdir } from "os";
+import { DEFAULT_TS_MAPPER, DEFAULT_RUST_MAPPER, resolveCSharpLanguageServer } from "../../src/core/defaults";
 import pkg from "../../package.json";
 
 const PROJECT_ROOT = resolve(import.meta.dir, "../..");
 const MCP_ENTRY = join(PROJECT_ROOT, "mcp.ts");
 const FIXTURE_DIR = resolve(import.meta.dir, "../fixtures/e2e-ts-project");
+const CSHARP_FIXTURE = resolve(import.meta.dir, "../fixtures/csharp-sample");
+// start_daemon spawns $VSLSP_BIN — point it at this checkout, not the installed binary.
+const VSLSP_SHIM = join(tmpdir(), `vslsp-e2e-shim-${process.pid}.sh`);
+
+let roslynAvailable = true;
+try {
+  resolveCSharpLanguageServer();
+} catch {
+  roslynAvailable = false;
+}
 
 // Expected tool names — must match mcp.ts registerTool calls
 const EXPECTED_TOOLS = [
@@ -123,10 +134,13 @@ beforeAll(async () => {
     `export function add(a: number, b: number): number {\n  return a + b;\n}\n`
   );
 
+  writeFileSync(VSLSP_SHIM, `#!/bin/sh\nexec "${process.execPath}" run "${join(PROJECT_ROOT, "vslsp.ts")}" "$@"\n`);
+  chmodSync(VSLSP_SHIM, 0o755);
+
   // Spawn MCP server and connect.
   // StdioClientTransport strips most env vars by design (security isolation).
-  // Explicitly forward DOTNET_ROOT so OmniSharp can find the .NET runtime for
-  // C# daemon tools (the daemon lifecycle integration test requires this).
+  // Explicitly forward DOTNET_ROOT so the Roslyn language server (a dotnet tool)
+  // can find the .NET runtime for C# daemon tools.
   transport = new StdioClientTransport({
     command: "bun",
     args: ["run", MCP_ENTRY],
@@ -139,6 +153,7 @@ beforeAll(async () => {
       SHELL: process.env.SHELL ?? "",
       DOTNET_ROOT: process.env.DOTNET_ROOT ?? "",
       DOTNET_INSTALL_DIR: process.env.DOTNET_INSTALL_DIR ?? "",
+      VSLSP_BIN: VSLSP_SHIM,
     },
   });
 
@@ -153,6 +168,7 @@ afterAll(async () => {
     // Server may already have exited
   }
   rmSync(FIXTURE_DIR, { recursive: true, force: true });
+  rmSync(VSLSP_SHIM, { force: true });
 });
 
 // --- Handshake & Discovery ---
@@ -929,68 +945,83 @@ describe("server error resilience", () => {
   });
 });
 
-// --- Daemon Lifecycle Integration (requires real .sln) ---
+// --- C# Integration (Roslyn language server, csharp-sample fixture) ---
 
-describe("daemon lifecycle via MCP (integration)", () => {
-  const SLN = process.env.FIRST_RESPONDER_SLN;
+describe.skipIf(!roslynAvailable)("C# via MCP (integration, Roslyn)", () => {
+  const SLN = join(CSHARP_FIXTURE, "Sample.sln");
+  const GREETER = join(CSHARP_FIXTURE, "Sample/Greeter.cs");
   const DAEMON_PORT = 17860; // dedicated port, avoids conflicts
 
-  if (!SLN) {
-    test.skip("FIRST_RESPONDER_SLN not set — skipping daemon lifecycle integration tests", () => {});
-    return;
-  }
+  test("one-shot get_diagnostics on a C# 14 solution is clean", async () => {
+    const result = await client.callTool({ name: "get_diagnostics", arguments: { solution: SLN } });
+    expect(result.isError).toBeFalsy();
+    const data = parseToolResult(result);
+    expectDiagnosticsResultSchema(data);
+    expect(data.summary.errors).toBe(0);
+  }, 200_000);
 
-  // Derive CS_FILE from the SLN directory so the path is portable
-  const CS_FILE = process.env.FIRST_RESPONDER_CS_FILE ??
-    join(SLN.replace(/\/[^/]+\.sln$/, ""), "src/FirstResponder.Cli/Theme.cs");
-
-  test("start_daemon → ready → verify_changes → stop_daemon", async () => {
-    // Start daemon
+  test("start_daemon → ready → verify_changes → find_symbol → stop_daemon", async () => {
     const startResult = await client.callTool({
       name: "start_daemon",
       arguments: { solution: SLN, port: DAEMON_PORT },
     });
     expect(startResult.isError).toBeFalsy();
-    const startData = parseToolResult(startResult);
-    expect(startData.port).toBe(DAEMON_PORT);
+    expect(parseToolResult(startResult).port).toBe(DAEMON_PORT);
 
-    // Poll until ready
-    const deadline = Date.now() + 120_000;
-    let ready = false;
-    while (Date.now() < deadline) {
-      const statusResult = await client.callTool({
-        name: "get_daemon_status",
-        arguments: { port: DAEMON_PORT },
+    try {
+      // Poll until ready; "loading" is reported while the workspace loads
+      const deadline = Date.now() + 180_000;
+      let statusData: any;
+      while (Date.now() < deadline) {
+        statusData = parseToolResult(await client.callTool({
+          name: "get_daemon_status",
+          arguments: { port: DAEMON_PORT },
+        }));
+        if (statusData.ready === true || statusData.status === "error") break;
+        expect(["loading", "not_running"]).toContain(statusData.status);
+        await Bun.sleep(1000);
+      }
+      expect(statusData.status).toBe("running");
+      expect(statusData.diagnosticsMode).toBe("pull");
+
+      const summary = parseToolResult(await client.callTool({
+        name: "get_diagnostics_summary",
+        arguments: { solution: SLN, use_daemon: true, port: DAEMON_PORT },
+      }));
+      expect(summary.errors).toBe(0);
+
+      // Dry-run a type error: reported for the changed file, disk untouched
+      const original = readFileSync(GREETER, "utf8");
+      const broken = original.replace('=> $"Hello, {name}";', "=> 42;");
+      const verifyResult = await client.callTool({
+        name: "verify_changes",
+        arguments: { changes: [{ file: GREETER, content: broken }], port: DAEMON_PORT },
       });
-      const statusData = parseToolResult(statusResult);
-      if (statusData.ready === true) { ready = true; break; }
-      await Bun.sleep(2000);
+      expect(verifyResult.isError).toBeFalsy();
+      const verifyData = parseToolResult(verifyResult);
+      expectDiagnosticsResultSchema(verifyData);
+      expect(verifyData.reverted).toBe(true);
+      expect(verifyData.summary.errors).toBeGreaterThan(0);
+      const diags = verifyData.files.flatMap((f: any) => f.diagnostics);
+      expect(diags.some((d: any) => d.code === "CS0029")).toBe(true);
+      for (const d of diags) expectDiagnosticEntrySchema(d, "csharp");
+      expect(readFileSync(GREETER, "utf8")).toBe(original);
+
+      // Revert really happened: the unchanged file verifies clean
+      const cleanVerify = parseToolResult(await client.callTool({
+        name: "verify_changes",
+        arguments: { changes: [{ file: GREETER, content: original }], port: DAEMON_PORT },
+      }));
+      expect(cleanVerify.summary.errors).toBe(0);
+
+      const symbols = parseToolResult(await client.callTool({
+        name: "find_symbol",
+        arguments: { query: "Greeter", port: DAEMON_PORT },
+      }));
+      expect(symbols.symbols.some((s: any) => s.name === "Greeter")).toBe(true);
+    } finally {
+      const stopResult = await client.callTool({ name: "stop_daemon", arguments: { port: DAEMON_PORT } });
+      expect(stopResult.isError).toBeFalsy();
     }
-    expect(ready).toBe(true);
-
-    // verify_changes with a real .cs file
-    const { readFileSync } = await import("fs");
-    const content = readFileSync(CS_FILE, "utf8");
-    const verifyResult = await client.callTool({
-      name: "verify_changes",
-      arguments: {
-        changes: [{ file: CS_FILE, content }],
-        port: DAEMON_PORT,
-        settle_ms: 3000,
-        timeout_ms: 30000,
-      },
-    });
-    expect(verifyResult.isError).toBeFalsy();
-    const verifyData = parseToolResult(verifyResult);
-    expectDiagnosticsResultSchema(verifyData);
-
-    // Stop daemon
-    const stopResult = await client.callTool({
-      name: "stop_daemon",
-      arguments: { port: DAEMON_PORT },
-    });
-    expect(stopResult.isError).toBeFalsy();
-    const stopData = parseToolResult(stopResult);
-    expect(stopData.status).toBeDefined();
-  }, 150_000);
+  }, 240_000);
 });

@@ -10,7 +10,7 @@ import { map } from "./src/code-mapping/mapper";
 import { matchFilePath, calculateSummary } from "./src/core/types";
 import { collectRustDiagnostics } from "./src/diagnostics/rust";
 import { collectTsDiagnostics } from "./src/diagnostics/typescript";
-import { DEFAULT_PORT, DEFAULT_TS_PORT, DEFAULT_RUST_PORT, DEFAULT_OMNISHARP, DEFAULT_VSLSP } from "./src/core/defaults";
+import { DEFAULT_PORT, DEFAULT_TS_PORT, DEFAULT_RUST_PORT, DEFAULT_VSLSP } from "./src/core/defaults";
 import { detectLanguage, getLanguageConfig, type DaemonLanguage } from "./src/core/language";
 import { setLogLevel, getLogLevel, log } from "./src/core/logger";
 import pkg from "./package.json";
@@ -373,6 +373,8 @@ function resolveManifestPath(solution?: string, manifest?: string, project?: str
 async function waitForSettle(port: number, settleMs: number, timeoutMs: number = 30000): Promise<void> {
   if (settleMs <= 0) return;
   const initial = await status(port);
+  // Pull-mode daemons (C#) finish analysis before acknowledging a change — nothing to settle.
+  if (initial.diagnosticsMode === "pull") return;
   const startCount = initial.updateCount;
   const deadline = Date.now() + timeoutMs;
   let lastCount = startCount;
@@ -387,6 +389,24 @@ async function waitForSettle(port: number, settleMs: number, timeoutMs: number =
     }
     // Settled: updateCount changed at least once and has been stable for settleMs
     if (lastCount > startCount && Date.now() - lastChangeAt >= settleMs) return;
+  }
+}
+
+/**
+ * Before reading daemon diagnostics: pull-mode daemons are waited on until their background
+ * workspace re-analysis finishes (exact, no guessing); push-mode daemons use settle_ms.
+ */
+async function waitForFreshDiagnostics(port: number, settleMs: number, timeoutMs: number = 120000): Promise<void> {
+  const initial = await status(port);
+  if (initial.diagnosticsMode !== "pull") {
+    await waitForSettle(port, settleMs);
+    return;
+  }
+  const deadline = Date.now() + timeoutMs;
+  let current = initial;
+  while ((current.pending ?? 0) > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 200));
+    current = await status(port);
   }
 }
 
@@ -417,7 +437,7 @@ server.registerTool(
       "Get compilation diagnostics for C#, Rust, or TypeScript — one tool, three overloads. " +
       "Provide exactly one of: solution (C#), manifest (Rust), or project (TypeScript). " +
       "Returns the same DiagnosticsResult schema for all languages: file paths, line numbers, error codes, severity. " +
-      "C#: runs OmniSharp against a .sln file. " +
+      "C#: runs Microsoft's Roslyn language server against a .sln/.slnx file (full-solution compiler diagnostics). " +
       "Rust: runs cargo check against a Cargo.toml. " +
       "TypeScript: runs tsc --noEmit against a tsconfig.json. " +
       "Use severity and limit to scope results — unfiltered responses on large codebases can return " +
@@ -425,7 +445,7 @@ server.registerTool(
     inputSchema: z.object({
       // === Provide exactly one (selects language): ===
       solution: z.string().optional().describe(
-        "C#: absolute path to .sln file. Provide this OR manifest OR project."
+        "C#: absolute path to .sln or .slnx file. Provide this OR manifest OR project."
       ),
       manifest: z.string().optional().describe(
         "Rust: path to Cargo.toml or directory containing one. Provide this OR solution OR project."
@@ -446,8 +466,7 @@ server.registerTool(
         "Combine with severity:'error' for a focused response under 10KB."
       ),
       // === C#-only (ignored for Rust/TypeScript): ===
-      timeout: z.number().optional().default(60000).describe("C# only. Max wait in ms for OmniSharp analysis."),
-      quiet_period: z.number().optional().default(5000).describe("C# only. Wait after last diagnostic before analysis is complete."),
+      timeout: z.number().optional().default(300000).describe("C# only. Max wait in ms for the solution to load and be analyzed (one-shot mode)."),
       use_daemon: z.boolean().optional().default(false).describe("C# only. Query running daemon instead of one-shot analysis."),
       port: z.number().optional().default(DEFAULT_PORT).describe("C# only. Daemon port (only used with use_daemon)."),
       settle_ms: z.number().optional().default(0).describe(
@@ -470,7 +489,7 @@ server.registerTool(
       openWorldHint: false,
     },
   },
-  async ({ solution, manifest, project, file, severity, limit, timeout, quiet_period, use_daemon, port, settle_ms, package: rustPackage, all_targets }) => {
+  async ({ solution, manifest, project, file, severity, limit, timeout, use_daemon, port, settle_ms, package: rustPackage, all_targets }) => {
     try {
       // --- Rust ---
       if (manifest) {
@@ -489,18 +508,13 @@ server.registerTool(
       // --- C# ---
       log("info", "get_diagnostics", { solution, use_daemon, file });
       if (use_daemon) {
-        if (settle_ms > 0) await waitForSettle(port, settle_ms);
+        await waitForFreshDiagnostics(port, settle_ms);
         const raw = await query({ port, file, summary: false });
         const result = applyDiagnosticsFilters(raw.data, severity, limit);
         return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
       }
 
-      const collector = new DiagnosticsCollector({
-        solutionPath: solution!,
-        omnisharpPath: DEFAULT_OMNISHARP,
-        timeout,
-        quietPeriod: quiet_period,
-      });
+      const collector = new DiagnosticsCollector({ solutionPath: solution!, timeout });
 
       let result = await collector.collect();
 
@@ -530,7 +544,7 @@ server.registerTool(
       "When use_daemon is true (or a daemon port is provided), queries the running daemon's summary endpoint — works for all languages. " +
       "One-shot mode (no daemon) is C#-only.",
     inputSchema: {
-      solution: z.string().optional().describe("C#: absolute path to .sln file. Provide this OR manifest OR project."),
+      solution: z.string().optional().describe("C#: absolute path to .sln or .slnx file. Provide this OR manifest OR project."),
       manifest: z.string().optional().describe("Rust: path to Cargo.toml or directory containing one. Provide this OR solution OR project."),
       project: z.string().optional().describe("TypeScript: path to tsconfig.json or directory containing one. Provide this OR solution OR manifest."),
       use_daemon: z.boolean().optional().default(false).describe("Query running daemon instead of one-shot analysis. Required for TypeScript and Rust."),
@@ -555,7 +569,7 @@ server.registerTool(
       if (use_daemon) {
         const lang = detectLanguage(manifestPath);
         const resolvedPort = port ?? getLanguageConfig(lang).defaultPort;
-        if (settle_ms > 0) await waitForSettle(resolvedPort, settle_ms);
+        await waitForFreshDiagnostics(resolvedPort, settle_ms);
         const result = await query({ port: resolvedPort, summary: true });
         return {
           content: [{ type: "text" as const, text: JSON.stringify(result.data, null, 2) }],
@@ -567,12 +581,7 @@ server.registerTool(
         return err("One-shot diagnostics summary (without daemon) is only supported for C#. Use use_daemon: true for TypeScript and Rust.");
       }
 
-      const collector = new DiagnosticsCollector({
-        solutionPath: solution,
-        omnisharpPath: DEFAULT_OMNISHARP,
-        timeout: 60000,
-        quietPeriod: 5000,
-      });
+      const collector = new DiagnosticsCollector({ solutionPath: solution, timeout: 300000 });
 
       const result = await collector.collect();
       return {
@@ -702,9 +711,9 @@ server.registerTool(
       "Required before calling verify_changes — the daemon enables dry-run compilation without writing to disk. " +
       "Also speeds up repeated get_diagnostics calls (use use_daemon=true). " +
       "After calling this, poll get_daemon_status until ready=true before using verify_changes. " +
-      "First startup takes 15–90s depending on project size. Daemon persists across tool calls.",
+      "First startup takes 10–90s depending on project size. Daemon persists across tool calls.",
     inputSchema: {
-      solution: z.string().optional().describe("C#: absolute path to .sln file"),
+      solution: z.string().optional().describe("C#: absolute path to .sln or .slnx file"),
       manifest: z.string().optional().describe("Rust: path to Cargo.toml or directory containing one"),
       project: z.string().optional().describe("TypeScript: path to tsconfig.json or directory containing one"),
       port: z.number().optional().describe("HTTP port for daemon. Defaults: C#=7850, TS=7851, Rust=7852"),
@@ -739,7 +748,7 @@ server.registerTool(
       const lvl = getLogLevel();
       if (lvl !== "error") spawnArgs.push("--log-level", lvl);
       // Explicitly pass process.env — Bun compiled binaries do not always propagate
-      // the full environment to grandchild processes (e.g. DOTNET_ROOT for OmniSharp).
+      // the full environment to grandchild processes (e.g. DOTNET_ROOT for the Roslyn language server).
       Bun.spawn(spawnArgs, {
         stdout: "ignore",
         stderr: "ignore",
@@ -752,6 +761,9 @@ server.registerTool(
 
       try {
         const result = await status(resolvedPort);
+        if (result.phase === "failed") {
+          return err(`Daemon failed to start: ${result.error}`);
+        }
         return ok({ status: "started", port: resolvedPort, solution: result.solution, ready: result.ready });
       } catch {
         return ok({ status: "starting", port: resolvedPort, solution: manifestPath, ready: false, message: "Initial analysis in progress. Poll get_daemon_status until ready=true." });
@@ -770,6 +782,7 @@ server.registerTool(
     description:
       "Check daemon status. Poll this after start_daemon until ready=true before calling verify_changes. " +
       "ready=true means the language server has fully loaded the project and diagnostics are live. " +
+      "status is 'loading' while the workspace loads and 'error' (with an error message) if startup failed — stop polling then. " +
       "updateCount increments each time the server processes a file change — use it to detect when analysis has settled. " +
       "Default port 7850 (C#) — use 7851 for TypeScript or 7852 for Rust.",
     inputSchema: {
@@ -786,7 +799,10 @@ server.registerTool(
   async ({ port }) => {
     try {
       const result = await status(port);
-      return ok({ status: "running", ...result });
+      if (result.phase === "failed") {
+        return ok({ ...result, status: "error", message: `Daemon failed to start: ${result.error}` });
+      }
+      return ok({ status: result.ready ? "running" : "loading", ...result });
     } catch (e) {
       if ((e as any).code === "DAEMON_NOT_RUNNING") {
         return ok({ status: "not_running", port });
@@ -888,7 +904,7 @@ server.registerTool(
         file: z.string().describe("Absolute path to source file"),
         content: z.string().describe("Proposed file content"),
       })).describe("Files to verify"),
-      settle_ms: z.number().optional().default(2000).describe("Wait after last OmniSharp update before collecting results"),
+      settle_ms: z.number().optional().default(2000).describe("Push-mode servers (TypeScript, Rust) only: wait after the last diagnostics update. C# results are exact and need no settling."),
       timeout_ms: z.number().optional().default(30000).describe("Max wait for analysis"),
       port: z.number().optional().default(DEFAULT_PORT).describe("Daemon port"),
     },
@@ -905,13 +921,14 @@ server.registerTool(
     const paths: string[] = [];
     try {
       log("info", "verify_changes", { files: changes.map(c => c.file).join(", ") });
-      // 1. Apply each change via in-memory notify (didChange)
+      // 1. Apply each change via in-memory notify (didChange). Pull-mode daemons re-analyze the
+      //    changed files before responding; no workspace pass since we only report these files.
       for (const c of changes) {
-        await notify({ port, file: c.file, content: c.content });
+        await notify({ port, file: c.file, content: c.content, workspace: false });
         paths.push(c.file);
       }
 
-      // 2. Wait for LSP server to settle
+      // 2. Push-mode servers publish asynchronously: wait for them to settle
       await waitForSettle(port, settle_ms, timeout_ms);
 
       // 3. Query diagnostics
@@ -921,9 +938,9 @@ server.registerTool(
       for (const filePath of paths) {
         try {
           const diskContent = readFileSync(filePath, "utf-8");
-          await notify({ port, file: filePath, content: diskContent });
+          await notify({ port, file: filePath, content: diskContent, workspace: false });
         } catch {
-          // File may not exist on disk (new file) — OmniSharp will reconcile on next didSave
+          // File may not exist on disk (new file) — the server reconciles on next didSave
         }
       }
 
@@ -943,9 +960,9 @@ server.registerTool(
       for (const filePath of paths) {
         try {
           const diskContent = readFileSync(filePath, "utf-8");
-          await notify({ port, file: filePath, content: diskContent });
+          await notify({ port, file: filePath, content: diskContent, workspace: false });
         } catch {
-          // Ignore — daemon may not be running; OmniSharp will reconcile on next didSave
+          // Ignore — daemon may not be running; the server reconciles on next didSave
         }
       }
       log("error", "tool error", { tool: "verify_changes", message: e instanceof Error ? e.message : String(e) });

@@ -1,10 +1,14 @@
 import { existsSync, watch, statSync, readdirSync } from "fs";
 import { resolve, dirname, join, basename } from "path";
-import { LSPClient } from "../core/lsp-client";
 import { DiagnosticsStore } from "./store";
-import { createHttpServer } from "./http";
+import { createHttpServer, type DaemonState } from "./http";
+import { startLanguageSession, type LanguageSession } from "./session";
 import { type DaemonLanguage, getLanguageConfig } from "../core/language";
-import { Glob } from "bun";
+
+// Large solutions (restore + design-time build) can take minutes on a cold start.
+const DAEMON_READY_TIMEOUT_MS = 10 * 60_000;
+const FAILED_LINGER_MS = 60_000;
+const WATCH_IGNORED_SEGMENTS = new Set(["obj", "bin", "node_modules", "target", ".git"]);
 
 interface ServeOptions {
   manifestPath: string;
@@ -22,94 +26,40 @@ export async function serve(options: ServeOptions): Promise<void> {
 
   config.manifestValidator(manifestPath);
 
-  const serverBinary = config.resolveServerBinary();
-  if (!existsSync(serverBinary) && !existsSync(serverBinary + ".exe")) {
-    throw new Error(
-      `LSP server binary not found at: ${serverBinary}\n` +
-      `Language: ${options.language}`
-    );
-  }
-
   console.error(`[vslsp] Starting ${options.language} daemon for ${manifestPath}`);
-  console.error(`[vslsp] LSP server: ${serverBinary}`);
 
   const store = new DiagnosticsStore(manifestPath);
+  const state: DaemonState = { phase: "loading", client: null, driver: null, startedAt: Date.now() };
 
-  const client = new LSPClient({
-    manifestPath,
-    serverBinary,
-    serverArgs: config.serverArgs(manifestPath),
-    languageId: config.languageId,
-    rootUri: config.rootUri(manifestPath),
-    timeout: 0, // Not used in daemon mode
-    quietPeriod: 0, // Not used in daemon mode
-    ...(config.initializationOptions
-      ? { initializationOptions: config.initializationOptions(manifestPath) }
-      : {}),
-  });
+  // HTTP comes up first so callers can observe loading progress and startup failures.
+  const server = createHttpServer({ port: options.port, state, store, solutionPath: manifestPath });
+  console.error(`[vslsp] HTTP server listening on http://127.0.0.1:${options.port}`);
 
-  // Wire up diagnostics handler
-  client.onDiagnostics((params) => {
-    store.handleDiagnostics(params);
-  });
-
-  // Start LSP server
-  await client.start();
-  console.error(`[vslsp] LSP server started, waiting for initial analysis...`);
-
-  // TypeScript and Rust language servers need files to be opened before
-  // workspace/symbol works. Open entry files from the project to bootstrap.
-  if (options.language === "typescript" || options.language === "rust") {
-    const rootDir = dirname(manifestPath);
-    const patterns = options.language === "typescript"
-      ? ["**/*.ts", "**/*.tsx"]
-      : ["**/*.rs"];
-    const EXCLUDED_SEGMENTS = new Set(["node_modules", "target", ".git", "dist"]);
-
-    let opened = 0;
-    const MAX_BOOTSTRAP_FILES = 50;
-    for (const pattern of patterns) {
-      const glob = new Glob(pattern);
-      for (const match of glob.scanSync({ cwd: rootDir, absolute: true })) {
-        if (match.split("/").some(seg => EXCLUDED_SEGMENTS.has(seg))) continue;
-        if (opened >= MAX_BOOTSTRAP_FILES) break;
-        try {
-          await client.didOpen(match);
-          opened++;
-        } catch (e) {
-          console.error(`[vslsp] Bootstrap didOpen error for ${match}: ${e}`);
-        }
-      }
-      if (opened >= MAX_BOOTSTRAP_FILES) break;
-    }
-    console.error(`[vslsp] Bootstrapped ${opened} files for ${options.language} workspace`);
+  let session: LanguageSession;
+  try {
+    session = await startLanguageSession(config, manifestPath, store, {
+      readyTimeoutMs: DAEMON_READY_TIMEOUT_MS,
+    });
+  } catch (e) {
+    state.phase = "failed";
+    state.error = e instanceof Error ? e.message : String(e);
+    console.error(`[vslsp] Startup failed: ${state.error}`);
+    // Linger so get_daemon_status can report the failure, then exit.
+    setTimeout(() => process.exit(1), FAILED_LINGER_MS);
+    return;
   }
-
-  // Wait for initial diagnostics batch (use quiet period detection)
-  const startTime = Date.now();
-  const MIN_WAIT = config.minWaitMs;
-  const QUIET_PERIOD = config.quietPeriodMs;
-
-  await new Promise<void>((resolve) => {
-    const check = setInterval(() => {
-      const elapsed = Date.now() - startTime;
-      const timeSinceUpdate = Date.now() - store.getLastUpdate();
-
-      if (elapsed >= MIN_WAIT && timeSinceUpdate >= QUIET_PERIOD) {
-        clearInterval(check);
-        resolve();
-      }
-
-      // Max wait of 60s for initial load
-      if (elapsed >= 60000) {
-        clearInterval(check);
-        resolve();
-      }
-    }, 500);
-  });
-
+  const { client, driver } = session;
+  state.client = client;
+  state.driver = driver;
+  state.phase = "ready";
   client.markReady();
   console.error(`[vslsp] Initial analysis complete. Files with diagnostics: ${store.getSummary().fileCount}`);
+
+  const onSourceChanged = (path: string) => {
+    client.didSave(path)
+      .then(() => driver.afterChange([path], { workspace: true }))
+      .catch((err) => console.error(`[vslsp] Error notifying change: ${err}`));
+  };
 
   // Start recursive file watcher for source files in project directory
   const rootDir = dirname(manifestPath);
@@ -125,8 +75,10 @@ export async function serve(options: ServeOptions): Promise<void> {
     }
   }, DEBOUNCE_CLEANUP_MS);
 
+  // Build output (obj/, bin/, target/) contains generated sources that churn on every build.
   const matchesWatchExtension = (path: string) =>
-    config.watchExtensions.some(ext => path.endsWith(ext));
+    config.watchExtensions.some(ext => path.endsWith(ext)) &&
+    !path.split(/[\\/]/).some(seg => WATCH_IGNORED_SEGMENTS.has(seg));
 
   // Use fs.watch with recursive: true - works on Linux with Bun
 
@@ -149,9 +101,7 @@ export async function serve(options: ServeOptions): Promise<void> {
       if (!existsSync(fullPath)) return;
 
       console.error(`[vslsp] File changed: ${fullPath}`);
-      client.didSave(fullPath).catch((err) => {
-        console.error(`[vslsp] Error notifying change: ${err}`);
-      });
+      onSourceChanged(fullPath);
       return;
     }
 
@@ -181,9 +131,7 @@ export async function serve(options: ServeOptions): Promise<void> {
                 recentlyChanged.set(sourcePath, now);
 
                 console.error(`[vslsp] File changed (atomic write): ${sourcePath}`);
-                client.didSave(sourcePath).catch((err) => {
-                  console.error(`[vslsp] Error notifying change: ${err}`);
-                });
+                onSourceChanged(sourcePath);
               }
             } catch (e) {
               console.error(`[vslsp] stat error during atomic write detection: ${e}`);
@@ -203,15 +151,6 @@ export async function serve(options: ServeOptions): Promise<void> {
   const extList = config.watchExtensions.join(", ");
   console.error(`[vslsp] Watching ${rootDir} recursively for ${extList} file changes`);
 
-  // Start HTTP server
-  const server = createHttpServer({
-    port: options.port,
-    client,
-    store,
-    solutionPath: manifestPath,
-  });
-
-  console.error(`[vslsp] HTTP server listening on http://localhost:${options.port}`);
   console.error(`[vslsp] Endpoints:`);
   console.error(`  GET  /health           - Health check`);
   console.error(`  GET  /status           - LSP server status`);

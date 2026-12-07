@@ -44,16 +44,14 @@ The daemon lets you verify edits compile *before* writing to disk. Start it once
 
 2. Poll until ready:
    mcp__vslsp__get_daemon_status()
-   → repeat until result.ready === true (takes 15–90s first run)
+   → repeat until result.ready === true (~5–30s); stop if result.status === "error"
 
 3. Verify proposed edits in-memory:
    mcp__vslsp__verify_changes({
      changes: [
        { file: "/abs/path/to/File.cs", content: "// full proposed content" },
        { file: "/abs/path/to/Other.cs", content: "// another file" }
-     ],
-     settle_ms: 2000,
-     timeout_ms: 30000
+     ]
    })
    → returns DiagnosticsResult + { verified_files, reverted: true }
    → result.clean === true means no errors — safe to write
@@ -67,7 +65,7 @@ The daemon lets you verify edits compile *before* writing to disk. Start it once
    mcp__vslsp__get_diagnostics({ solution: "/abs/path/Project.sln", use_daemon: true })
 ```
 
-> `verify_changes` never writes to disk. It applies changes in-memory, waits for OmniSharp to settle, reads diagnostics, then reverts. Your disk state is always preserved.
+> `verify_changes` never writes to disk. It applies changes in-memory, pulls exact diagnostics for those files from the Roslyn language server, then reverts. Errors the change causes in other files show up in step 6. Your disk state is always preserved.
 
 ### Quick check without daemon
 

@@ -17,6 +17,8 @@ export interface NotifyOptions {
   port: number;
   file: string;
   content?: string;
+  /** Pull-mode daemons: also re-analyze the whole workspace in the background (default true). */
+  workspace?: boolean;
 }
 
 export interface NotifyResult {
@@ -28,6 +30,12 @@ export interface NotifyResult {
 export interface StatusResult {
   solution: string;
   ready: boolean;
+  phase?: "loading" | "ready" | "failed";
+  error?: string;
+  elapsedMs?: number;
+  /** "pull" daemons report in-flight analysis via `pending`; "push" daemons only via updateCount. */
+  diagnosticsMode?: "push" | "pull" | null;
+  pending?: number;
   updateCount: number;
   lastUpdate: string;
 }
@@ -115,14 +123,14 @@ export async function notify(options: NotifyOptions): Promise<NotifyResult> {
     if (options.content !== undefined) {
       // Send content change (didChange)
       endpoint = "/file-content";
-      body = { path: filePath, content: options.content };
+      body = { path: filePath, content: options.content, workspace: options.workspace };
     } else {
       // File saved on disk (didSave)
       if (!existsSync(filePath)) {
         throw new Error(`File not found: ${filePath}`);
       }
       endpoint = "/file-changed";
-      body = { path: filePath };
+      body = { path: filePath, workspace: options.workspace };
     }
 
     const response = await fetch(`${baseUrl}${endpoint}`, {

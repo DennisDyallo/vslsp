@@ -1,6 +1,8 @@
 # vslsp — Agent Reference
 
-MCP server version: **1.9.1** | Tools: **10** | Languages: C#, Rust, TypeScript
+MCP server version: **2.0.0** | Tools: **10** | Languages: C#, Rust, TypeScript
+
+C# is served by Microsoft's Roslyn language server (`roslyn-language-server`, the server behind C# Dev Kit) — full C# 14 / .NET 10 support. OmniSharp was removed in 2.0.
 
 ---
 
@@ -21,11 +23,13 @@ For Rust/TypeScript, `get_diagnostics` IS the summary (already compact when clea
 
 | Language | Pre-write check | Post-write check |
 |----------|----------------|-----------------|
-| **C#** | `verify_changes` (daemon required) | `get_diagnostics({ solution, severity: "error", limit: 20, use_daemon: true, settle_ms: 3000 })` |
+| **C#** | `verify_changes` (daemon required) | `notify_file_changed({ file })` then `get_diagnostics({ solution, severity: "error", limit: 20, use_daemon: true })` |
 | **Rust** | — (no dry-run) | `get_diagnostics({ manifest, severity: "error" })` |
 | **TypeScript** | — (no dry-run) | `get_diagnostics({ project, severity: "error" })` |
 
-> **Avoiding stale diagnostics:** After writing files, always pass `settle_ms: 3000` to `notify_file_changed` or `get_diagnostics` (daemon mode). Without it, the LSP server may not have finished reanalyzing and you'll get stale results.
+> **Avoiding stale diagnostics:**
+> - **C# (pull mode):** no guessing needed. `notify_file_changed` returns once the changed file is re-analyzed; daemon `get_diagnostics`/`get_diagnostics_summary` automatically wait for the background solution-wide re-analysis (cross-file errors) to finish. `settle_ms` is ignored.
+> - **TypeScript/Rust (push mode):** after writing files, pass `settle_ms: 3000` to `notify_file_changed` or `get_diagnostics`, or you may read stale results.
 
 ### Step 3 — understand unfamiliar code (use sparingly, always filter)
 
@@ -51,12 +55,14 @@ The C# daemon enables **dry-run compilation** — check whether edits compile *b
 
 ```
 1. start_daemon({ solution: "/abs/path/to/Project.sln" })
-2. poll get_daemon_status() until ready === true  ← takes 10–90s on first run
+2. poll get_daemon_status() until ready === true  ← ~5s small solutions, ~25s for 1,500 files
 3. verify_changes({ changes: [{ file: "/abs/path/File.cs", content: "..." }] })
    → returns DiagnosticsResult + verified_files; reverted: true means changes were not kept
+   → exact for the changed files (~0.2s); errors in OTHER files are not checked here
 4. If clean: write files to disk
-5. notify_file_changed({ file: "/abs/path/File.cs", settle_ms: 3000 }) for each written file
-6. get_diagnostics({ solution: "/abs/path/Project.sln", use_daemon: true }) to confirm final state
+5. notify_file_changed({ file: "/abs/path/File.cs" }) for each written file
+6. get_diagnostics({ solution: "/abs/path/Project.sln", use_daemon: true, severity: "error" })
+   → waits for the solution-wide re-analysis, so cross-file breakage (renames, signature changes) shows up
 ```
 
 > **verify_changes requires a running, ready daemon.** If you skip steps 1–2, it will error. The daemon persists across calls — you only need to start it once per session.
@@ -66,8 +72,8 @@ The C# daemon enables **dry-run compilation** — check whether edits compile *b
 loop:
   result = get_daemon_status()
   if result.ready === true → proceed
-  if result.status === "error" → something went wrong, check OmniSharp
-  wait and retry (daemon typically ready in 15–60s, up to 90s for large solutions)
+  if result.status === "error" → startup failed; result.error says why (e.g. roslyn-language-server missing) — stop polling
+  if result.status === "loading" → wait and retry (result.elapsedMs shows progress)
 ```
 
 **verify_changes payload:**
@@ -82,7 +88,7 @@ loop:
 }
 ```
 
-The daemon applies changes in-memory, waits `settle_ms` for diagnostics to stabilize, then reverts. Your disk is never touched.
+The daemon applies changes in-memory, pulls diagnostics for exactly those files, then reverts. Your disk is never touched.
 
 **notify_file_changed:**
 - With `content`: in-memory update (daemon uses the provided string, does not read disk)
@@ -154,8 +160,9 @@ get_diagnostics(solution | manifest | project, file?, severity?, limit?, ...)
             "error" = errors only; "warning" = errors + warnings; default: all
   limit:    max total diagnostics to return (e.g. 20). Applied after severity filter.
 
-  C#-only: timeout?, quiet_period?, use_daemon?, port?, settle_ms?
-  settle_ms: daemon only — wait for diagnostics to stabilize (2000–3000 after writes)
+  C#-only: timeout?, use_daemon?, port?
+  settle_ms: push-mode daemons (TS/Rust) — wait for diagnostics to stabilize (2000–3000 after writes).
+             C# daemons always wait for in-flight re-analysis instead.
   Rust-only: package?, all_targets?
 
 get_diagnostics_summary(solution | manifest | project, use_daemon?, port?, settle_ms?)
@@ -171,12 +178,13 @@ start_daemon(solution | manifest | project, port?)
     project:  TypeScript — path to tsconfig.json
   Port defaults: C#=7850, TypeScript=7851, Rust=7852
 
-get_daemon_status(port?)             → { status, ready, updateCount, solution }
+get_daemon_status(port?)             → { status: running|loading|error|not_running, ready, phase, error?,
+                                         elapsedMs, diagnosticsMode: pull|push, pending, updateCount, solution }
 stop_daemon(port?)                   → { status, port }
 
 notify_file_changed(file, content?, settle_ms?, port?)
   → { ok, file }   content = in-memory update; omit to read from disk
-  settle_ms: wait for diagnostics to stabilize (2000–3000 recommended after writes)
+  settle_ms: TS/Rust only — wait for diagnostics to stabilize (2000–3000 recommended after writes)
 
 verify_changes(changes[{file, content}], settle_ms?, timeout_ms?, port?)
   → DiagnosticsResult + { verified_files, reverted: true }
@@ -278,7 +286,8 @@ Every member always emits all fields (no nulls):
 - All mappers (CSharpMapper, RustMapper, TSMapper) are opt-in; install with `vslsp install-mapper <lang>`
 - Daemon default port: `7850` (see `src/core/defaults.ts`)
 - Daemon binds to `127.0.0.1` only — not accessible from LAN
-- OmniSharp requires .NET 6.0+; `cargo` must be in PATH for Rust; `tsc`/`bunx` required for TS diagnostics
+- C# requires the .NET SDK the solution targets plus `roslyn-language-server` (`dotnet tool install --global roslyn-language-server --prerelease`; override path with `VSLSP_CSHARP_LS`); `cargo` must be in PATH for Rust; `tsc`/`bunx` required for TS diagnostics
+- C# diagnostics are compiler diagnostics (syntax + semantic); Roslyn analyzers/IDE style rules are not reported
 - Paths passed to all tools must be **absolute** — relative paths are not supported
 
 ---
@@ -289,11 +298,11 @@ Every member always emits all fields (no nulls):
 |--------|------|
 | CLI | `~/.local/share/vslsp/vslsp` |
 | MCP server | `~/.local/share/vslsp/vslsp-mcp` |
-| OmniSharp (C#) | `~/.local/share/vslsp/omnisharp/OmniSharp` |
+| Roslyn language server (C#) | `~/.dotnet/tools/roslyn-language-server` (dotnet global tool) |
 | CSharpMapper (C#) | `~/.local/share/vslsp/csharp-mapper/CSharpMapper` |
 | RustMapper (Rust) | `~/.local/share/vslsp/rust-mapper/RustMapper` |
 | TSMapper (TypeScript) | `~/.local/share/vslsp/ts-mapper/TSMapper` |
-| MCP registered in | `~/.claude.json` under `mcpServers.vslsp` |
+| MCP registered in | `~/.claude.json` under `mcpServers.vslsp`; OpenCode: `mcp.vslsp` in `opencode.json(c)` |
 
 ---
 
@@ -305,8 +314,11 @@ Every member always emits all fields (no nulls):
 | `vslsp.ts` | CLI entry point, `install-mapper` command |
 | `src/core/types.ts` | `DiagnosticsResult`, `DiagnosticEntry`, shared types |
 | `src/core/language.ts` | `LanguageConfig`, `detectLanguage`, per-language daemon configs |
-| `src/core/defaults.ts` | `DEFAULT_PORT`, `DEFAULT_VSLSP`, `DEFAULT_OMNISHARP`, binary paths |
-| `src/diagnostics/collector.ts` | OmniSharp LSP session, C# diagnostics collection |
+| `src/core/defaults.ts` | `DEFAULT_PORT`, `DEFAULT_VSLSP` (`$VSLSP_BIN`), `resolveCSharpLanguageServer()`, binary paths |
+| `src/core/lsp-client.ts` | LSP connection: sync, server→client requests, pull-diagnostics requests |
+| `src/diagnostics/session.ts` | Starts a language server and loads the workspace (shared by daemon + one-shot) |
+| `src/diagnostics/pull.ts` | `PullDiagnosticsCoordinator` — drives LSP 3.17 pull diagnostics into the store |
+| `src/diagnostics/collector.ts` | One-shot C# diagnostics collection |
 | `src/diagnostics/client.ts` | HTTP client for daemon (query/notify/stop/status) |
 | `src/diagnostics/http.ts` | Daemon HTTP server |
 | `src/diagnostics/rust.ts` | `collectRustDiagnostics()` via `cargo check --message-format=json` |

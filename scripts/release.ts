@@ -135,7 +135,7 @@ console.log("  ✓ No TypeScript errors");
 
 // Tests
 console.log("\n→ Running test suite...");
-runPassthrough("bun", ["test", "--timeout", "60000"], {
+runPassthrough("bun", ["test", "./tests", "--timeout", "60000"], {
   failMessage: "Tests failed. Fix failures before releasing.",
 });
 console.log("  ✓ All tests pass");

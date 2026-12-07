@@ -1,20 +1,46 @@
 import type { Server } from "bun";
 import type { LSPClient } from "../core/lsp-client";
 import type { DiagnosticsStore } from "./store";
+import type { DiagnosticsDriver } from "./pull";
 import { existsSync } from "fs";
 import { fileURLToPath } from "url";
 import { log } from "../core/logger";
 import { symbolKindToString } from "../core/types";
 
-export interface HttpServerOptions {
-  port: number;
-  client: LSPClient;
-  store: DiagnosticsStore;
-  solutionPath: string;
+/** Mutable daemon state: the HTTP server comes up before the language server finishes loading. */
+export interface DaemonState {
+  phase: "loading" | "ready" | "failed";
+  client: LSPClient | null;
+  driver: DiagnosticsDriver | null;
+  error?: string;
+  startedAt: number;
 }
 
+export interface HttpServerOptions {
+  port: number;
+  state: DaemonState;
+  store: DiagnosticsStore;
+  solutionPath: string;
+  /** Invoked by POST /stop after the response is sent. Default: exit the process. */
+  onStop?: () => void;
+}
+
+class NotReadyError extends Error {}
+
 export function createHttpServer(options: HttpServerOptions) {
-  const { port, client, store, solutionPath } = options;
+  const { port, state, store, solutionPath } = options;
+  const onStop = options.onStop ?? (() => process.exit(0));
+
+  const live = (): { client: LSPClient; driver: DiagnosticsDriver } => {
+    if (state.phase !== "ready" || !state.client || !state.driver) {
+      throw new NotReadyError(
+        state.phase === "failed"
+          ? `Daemon failed to start: ${state.error}`
+          : "Daemon is still loading the workspace. Poll get_daemon_status until ready=true."
+      );
+    }
+    return { client: state.client, driver: state.driver };
+  };
 
   return Bun.serve({
     hostname: "127.0.0.1",
@@ -34,7 +60,12 @@ export function createHttpServer(options: HttpServerOptions) {
         if (method === "GET" && path === "/status") {
           return Response.json({
             solution: solutionPath,
-            ready: client.isReady,
+            ready: state.phase === "ready",
+            phase: state.phase,
+            ...(state.error ? { error: state.error } : {}),
+            elapsedMs: Date.now() - state.startedAt,
+            diagnosticsMode: state.driver?.mode ?? null,
+            pending: state.driver?.pending() ?? 0,
             updateCount: store.getUpdateCount(),
             lastUpdate: new Date(store.getLastUpdate()).toISOString(),
           });
@@ -42,6 +73,7 @@ export function createHttpServer(options: HttpServerOptions) {
 
         // GET /diagnostics
         if (method === "GET" && path === "/diagnostics") {
+          live();
           const file = url.searchParams.get("file");
           const result = file ? store.getByFile(file) : store.getAll();
           return Response.json(result);
@@ -49,12 +81,14 @@ export function createHttpServer(options: HttpServerOptions) {
 
         // GET /diagnostics/summary
         if (method === "GET" && path === "/diagnostics/summary") {
+          live();
           return Response.json(store.getSummary());
         }
 
         // POST /file-changed - notify file saved on disk
         if (method === "POST" && path === "/file-changed") {
-          const body = await req.json() as { uri?: string; path?: string };
+          const { client, driver } = live();
+          const body = await req.json() as { uri?: string; path?: string; workspace?: boolean };
           const filePath = body.uri || body.path;
           if (!filePath) {
             return Response.json({ error: "Missing 'uri' or 'path' in body" }, { status: 400 });
@@ -66,12 +100,14 @@ export function createHttpServer(options: HttpServerOptions) {
           }
 
           await client.didSave(normalizedPath);
+          await driver.afterChange([normalizedPath], { workspace: body.workspace !== false });
           return Response.json({ ok: true, action: "didSave", path: normalizedPath });
         }
 
         // POST /file-content - send content change without saving
         if (method === "POST" && path === "/file-content") {
-          const body = await req.json() as { uri?: string; path?: string; content: string };
+          const { client, driver } = live();
+          const body = await req.json() as { uri?: string; path?: string; content: string; workspace?: boolean };
           const filePath = body.uri || body.path;
           if (!filePath) {
             return Response.json({ error: "Missing 'uri' or 'path' in body" }, { status: 400 });
@@ -82,6 +118,7 @@ export function createHttpServer(options: HttpServerOptions) {
 
           const normalizedPath = filePath.startsWith("file://") ? fileURLToPath(filePath) : filePath;
           await client.didChange(normalizedPath, body.content);
+          await driver.afterChange([normalizedPath], { workspace: body.workspace !== false });
           return Response.json({ ok: true, action: "didChange", path: normalizedPath });
         }
 
@@ -95,7 +132,7 @@ export function createHttpServer(options: HttpServerOptions) {
           const rawLimit = parseInt(url.searchParams.get("limit") ?? "50");
           const limit = isNaN(rawLimit) ? 50 : rawLimit;
 
-          const rawSymbols = await client.workspaceSymbol(query);
+          const rawSymbols = await live().client.workspaceSymbol(query);
           let symbols = rawSymbols.map((s: any) => ({
             name: s.name,
             kind: symbolKindToString(s.kind),
@@ -129,7 +166,7 @@ export function createHttpServer(options: HttpServerOptions) {
             return Response.json({ error: "line and column must be numeric" }, { status: 400 });
           }
 
-          const refs = await client.references(file, parsedLine, parsedColumn);
+          const refs = await live().client.references(file, parsedLine, parsedColumn);
 
           const normalizedFile = file.startsWith("file://") ? fileURLToPath(file) : file;
           const allLocations = refs.map((r: any) => ({
@@ -152,7 +189,7 @@ export function createHttpServer(options: HttpServerOptions) {
 
         // POST /stop
         if (method === "POST" && path === "/stop") {
-          setTimeout(() => process.exit(0), 100);
+          setTimeout(onStop, 100);
           return Response.json({ ok: true, message: "Daemon stopping" });
         }
 
@@ -160,6 +197,9 @@ export function createHttpServer(options: HttpServerOptions) {
         return Response.json({ error: "Not found" }, { status: 404 });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        if (err instanceof NotReadyError) {
+          return Response.json({ error: message }, { status: 503 });
+        }
         log("error", "http error", { path, message });
         return Response.json({ error: message }, { status: 500 });
       }

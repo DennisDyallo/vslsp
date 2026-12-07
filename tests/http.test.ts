@@ -47,6 +47,25 @@ const mockClient = {
   },
 };
 
+// Mock driver — records afterChange calls
+let lastAfterChange: { paths: string[]; workspace: boolean } | null = null;
+const mockDriver = {
+  mode: "pull" as const,
+  afterChange: async (paths: string[], opts: { workspace: boolean }) => {
+    lastAfterChange = { paths, workspace: opts.workspace };
+  },
+  pending: () => 0,
+};
+
+const state = {
+  phase: "ready" as "loading" | "ready" | "failed",
+  client: mockClient as any,
+  driver: mockDriver as any,
+  error: undefined as string | undefined,
+  startedAt: Date.now(),
+};
+let stopCalls = 0;
+
 let server: Server<unknown>;
 let tempDir: string;
 let originalExit: typeof process.exit;
@@ -55,15 +74,16 @@ beforeAll(() => {
   tempDir = join(tmpdir(), "vslsp-http-test-" + Date.now());
   mkdirSync(tempDir, { recursive: true });
 
-  // Prevent process.exit from killing the test runner when testing /stop
+  // Belt and braces: nothing in this file should exit the runner
   originalExit = process.exit;
   process.exit = (() => {}) as any;
 
   server = createHttpServer({
     port: TEST_PORT,
-    client: mockClient as any,
+    state,
     store: mockStore as any,
     solutionPath: "/test/Solution.sln",
+    onStop: () => { stopCalls++; },
   });
 });
 
@@ -249,12 +269,77 @@ describe("HTTP server — real behavior", () => {
   });
 
   describe("POST /stop", () => {
-    test("returns 200 with ok:true and stopping message", async () => {
+    test("returns 200 with ok:true and stopping message, then invokes onStop", async () => {
       const res = await fetch(`${BASE_URL}/stop`, { method: "POST" });
       expect(res.status).toBe(200);
       const body = await jsonBody(res);
       expect(body.ok).toBe(true);
       expect(body.message).toContain("stopping");
+      await Bun.sleep(150);
+      expect(stopCalls).toBe(1);
+    });
+  });
+
+  describe("pull-diagnostics driver", () => {
+    test("/file-content re-analyzes the changed file, honoring workspace:false", async () => {
+      lastAfterChange = null;
+      const res = await fetch(`${BASE_URL}/file-content`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "/virtual/A.cs", content: "class A {}", workspace: false }),
+      });
+      expect(res.status).toBe(200);
+      expect(lastAfterChange as unknown).toEqual({ paths: ["/virtual/A.cs"], workspace: false });
+    });
+
+    test("/file-content defaults to workspace:true", async () => {
+      lastAfterChange = null;
+      await fetch(`${BASE_URL}/file-content`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "/virtual/A.cs", content: "class A {}" }),
+      });
+      expect(lastAfterChange!.workspace).toBe(true);
+    });
+
+    test("/status exposes phase, diagnosticsMode and pending", async () => {
+      const body = await jsonBody(await fetch(`${BASE_URL}/status`));
+      expect(body.phase).toBe("ready");
+      expect(body.diagnosticsMode).toBe("pull");
+      expect(body.pending).toBe(0);
+      expect(typeof body.elapsedMs).toBe("number");
+    });
+  });
+
+  describe("daemon phases", () => {
+    test("while loading: /status answers ready=false and data endpoints return 503", async () => {
+      state.phase = "loading";
+      try {
+        const status = await jsonBody(await fetch(`${BASE_URL}/status`));
+        expect(status.ready).toBe(false);
+        expect(status.phase).toBe("loading");
+
+        const diag = await fetch(`${BASE_URL}/diagnostics`);
+        expect(diag.status).toBe(503);
+        expect((await jsonBody(diag)).error).toContain("still loading");
+      } finally {
+        state.phase = "ready";
+      }
+    });
+
+    test("after a failed start: /status carries the error", async () => {
+      state.phase = "failed";
+      state.error = "roslyn-language-server not found";
+      try {
+        const status = await jsonBody(await fetch(`${BASE_URL}/status`));
+        expect(status.phase).toBe("failed");
+        expect(status.error).toContain("roslyn-language-server");
+        const diag = await fetch(`${BASE_URL}/diagnostics/summary`);
+        expect(diag.status).toBe(503);
+      } finally {
+        state.phase = "ready";
+        state.error = undefined;
+      }
     });
   });
 });

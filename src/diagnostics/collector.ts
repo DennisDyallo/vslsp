@@ -1,40 +1,20 @@
-import { LSPClient } from "../core/lsp-client";
-import {
-  type DiagnosticsResult,
-  type LSPClientOptions,
-} from "../core/types";
+import { type DiagnosticsResult } from "../core/types";
 import { existsSync } from "fs";
-import { resolve, dirname } from "path";
+import { resolve } from "path";
+import { getLanguageConfig } from "../core/language";
 import { DiagnosticsStore } from "./store";
+import { startLanguageSession } from "./session";
 
-/** Options for one-shot C# diagnostics collection (backward-compatible shape). */
+/** Options for one-shot C# diagnostics collection. */
 export interface CollectorOptions {
   solutionPath: string;
-  omnisharpPath: string;
+  /** Max wait in ms for the solution to load and the first full diagnostics pass. */
   timeout: number;
-  quietPeriod: number;
 }
 
+/** Start the C# language server, collect full-solution diagnostics once, and shut down. */
 export class DiagnosticsCollector {
-  private client: LSPClient;
-  private store: DiagnosticsStore;
-  private options: CollectorOptions;
-
-  constructor(options: CollectorOptions) {
-    this.options = options;
-    // Map legacy collector options to new LSPClientOptions
-    const lspOptions: LSPClientOptions = {
-      manifestPath: options.solutionPath,
-      serverBinary: options.omnisharpPath,
-      serverArgs: ["-lsp", "-s", options.solutionPath],
-      languageId: "csharp",
-      rootUri: `file://${dirname(options.solutionPath)}`,
-      timeout: options.timeout,
-      quietPeriod: options.quietPeriod,
-    };
-    this.client = new LSPClient(lspOptions);
-    this.store = new DiagnosticsStore(options.solutionPath);
-  }
+  constructor(private options: CollectorOptions) {}
 
   async collect(): Promise<DiagnosticsResult> {
     const solutionPath = resolve(this.options.solutionPath);
@@ -42,35 +22,14 @@ export class DiagnosticsCollector {
       throw new Error(`Solution file not found: ${solutionPath}`);
     }
 
-    this.client.onDiagnostics((params) => this.store.handleDiagnostics(params));
+    const config = getLanguageConfig("csharp");
+    config.manifestValidator(solutionPath);
 
-    await this.client.start();
-
-    // Wait for diagnostics to settle (no new ones for quietPeriod)
-    await this.waitForCompletion();
-
-    await this.client.stop();
-
-    return this.store.getAll();
-  }
-
-  private async waitForCompletion(): Promise<void> {
-    const startTime = Date.now();
-    const MIN_WAIT = 10000; // Wait at least 10s for OmniSharp to load
-
-    return new Promise((resolve) => {
-      const checkInterval = setInterval(() => {
-        const elapsed = Date.now() - startTime;
-        const timeSinceLastUpdate = Date.now() - this.store.getLastUpdate();
-
-        if (elapsed >= this.options.timeout) {
-          clearInterval(checkInterval);
-          resolve(); // Timeout reached, return what we have
-        } else if (elapsed >= MIN_WAIT && timeSinceLastUpdate >= this.options.quietPeriod) {
-          clearInterval(checkInterval);
-          resolve(); // Quiet period reached, diagnostics are complete
-        }
-      }, 100);
+    const store = new DiagnosticsStore(solutionPath);
+    const { client } = await startLanguageSession(config, solutionPath, store, {
+      readyTimeoutMs: this.options.timeout,
     });
+    await client.stop();
+    return store.getAll();
   }
 }

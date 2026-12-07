@@ -6,14 +6,14 @@ vslsp fixes that. It's an MCP server that gives agents full compilation diagnost
 
 ## Install
 
-> **C# users:** vslsp uses OmniSharp for C# diagnostics, which requires .NET 6.0+. Verify first: `dotnet --version`. ([Install .NET](https://dotnet.microsoft.com/download))
+> **C# users:** vslsp uses Microsoft's Roslyn language server (`roslyn-language-server`, the server behind C# Dev Kit) for C# diagnostics — full C# 14 / .NET 10 support. It needs the .NET SDK your solution targets. Verify first: `dotnet --version`. ([Install .NET](https://dotnet.microsoft.com/download))
 > **Rust / TypeScript users:** No .NET required — you can skip C# entirely.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/DennisDyallo/vslsp/main/install.sh | bash
 ```
 
-Installs the CLI and MCP server. **OmniSharp (C#) and CSharpMapper are only downloaded if you select C#** — you won't pay for .NET if you don't need it. RustMapper and TSMapper are opt-in. You'll be prompted interactively, or pass `--mappers`:
+Installs the CLI and MCP server. **roslyn-language-server (C#, installed as a dotnet global tool) and CSharpMapper are only installed if you select C#** — you won't pay for .NET if you don't need it. RustMapper and TSMapper are opt-in. You'll be prompted interactively, or pass `--mappers`:
 
 ```bash
 # Install with specific mappers
@@ -106,9 +106,9 @@ All paths must be absolute.
 ```
 get_code_structure(dir)            ← understand the codebase without reading files
          ↓
-start_daemon(solution.sln)         ← start OmniSharp analysis server
+start_daemon(solution.sln)         ← start the Roslyn language server
          ↓
-get_daemon_status()                ← poll until ready: true (10–90s first run)
+get_daemon_status()                ← poll until ready: true (~5–30s)
          ↓
 verify_changes([{file, content}])  ← check proposed edits compile (no disk write)
          ↓
@@ -164,7 +164,7 @@ Pass the path to `tsconfig.json` directly, or the directory containing it — vs
 |------|----------|---------|
 | `get_diagnostics` | C# / Rust / TypeScript | Compilation errors and warnings — pass `solution` (C#), `manifest` (Rust), or `project` (TypeScript) |
 | `get_diagnostics_summary` | C# | Error/warning/info/hint counts only |
-| `start_daemon` | C# | Start persistent OmniSharp analysis server |
+| `start_daemon` | C# | Start persistent Roslyn language server |
 | `stop_daemon` | C# | Stop it |
 | `get_daemon_status` | C# | Check if ready (poll this after start_daemon) |
 | `notify_file_changed` | C# | Tell daemon a file was saved to disk |
@@ -175,8 +175,9 @@ Pass the path to `tsconfig.json` directly, or the directory containing it — vs
 
 ### C# features
 
-- .NET 6.0 or later — verify with `dotnet --version`
-- `DOTNET_ROOT` environment variable must be set if OmniSharp fails to start (see Troubleshooting)
+- The .NET SDK your solution targets — verify with `dotnet --version`
+- `roslyn-language-server` — `dotnet tool install --global roslyn-language-server --prerelease` (the installer does this). Override its location with `VSLSP_CSHARP_LS`
+- `DOTNET_ROOT` may need to be set if the language server fails to start (see Troubleshooting)
 
 ### Rust features
 
@@ -211,9 +212,19 @@ ls ~/.local/share/vslsp/ts-mapper/TSMapper         2>/dev/null && echo "✓ TSMa
 
 ## Troubleshooting
 
-**OmniSharp fails to start / "libhostfxr.dylib could not be found"**
+**C# language server not found**
 
-OmniSharp is a framework-dependent .NET binary and needs to locate the .NET host. Set `DOTNET_ROOT` to your .NET installation:
+`get_daemon_status` returns `status: "error"` with the reason. Install the server, then restart the daemon:
+
+```bash
+dotnet tool install --global roslyn-language-server --prerelease
+```
+
+If it's installed somewhere unusual, point vslsp at it: `export VSLSP_CSHARP_LS=/path/to/roslyn-language-server`.
+
+**Language server fails to start / "libhostfxr.dylib could not be found"**
+
+`roslyn-language-server` is a dotnet tool and needs to locate the .NET host. Set `DOTNET_ROOT` to your .NET installation:
 
 ```bash
 # Find your .NET root
@@ -225,15 +236,14 @@ export DOTNET_ROOT=/usr/local/share/dotnet   # adjust to your path
 
 Restart your shell (and your MCP client) after setting it.
 
-**Daemon never becomes ready / get_daemon_status returns ready: false indefinitely**
+**Daemon stays in `loading`**
 
-OmniSharp loads the full solution — on first run against a large solution this can take 60–90 seconds. Poll with a reasonable timeout. If it still doesn't become ready, work through these steps in order:
+The Roslyn server restores and loads every project in the solution — usually 5–30 seconds, longer on a cold NuGet cache. `get_daemon_status` reports `elapsedMs` while loading and `status: "error"` if startup fails. If it never finishes:
 
-1. **Verify the `.sln` path is absolute and correct** — `ls /absolute/path/to/Your.sln` must return the file
-2. **Confirm `dotnet` is in PATH** — `dotnet --version` must print a version ≥ 6.0
+1. **Verify the `.sln`/`.slnx` path is absolute and correct** — `ls /absolute/path/to/Your.sln` must return the file
+2. **Confirm the solution builds** — `dotnet build Your.sln`; missing SDKs or packages also break loading
 3. **Check if port 7850 is in use** — `lsof -i :7850`; if occupied, pass a different port: `start_daemon({ solution: "...", port: 7851 })`
-4. **Check OmniSharp output** — run `vslsp serve --solution /abs/path/to/Your.sln` in a terminal; OmniSharp startup errors appear on stderr and will be visible directly
-5. **Set `DOTNET_ROOT`** if dotnet is installed but OmniSharp can't find it: `export DOTNET_ROOT=$(dirname $(dirname $(which dotnet)))`, then restart your MCP client
+4. **Run the daemon in a terminal** — `vslsp serve --solution /abs/path/to/Your.sln`; language server errors appear on stderr
 
 **Custom daemon port / port 7850 already in use**
 

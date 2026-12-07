@@ -22,11 +22,11 @@ function makeDiagParams(uri: string, diagnostics: Array<{
 
 describe("DiagnosticsStore — real-world scenarios", () => {
   test("accumulates diagnostics across multiple files like a real LSP session", () => {
-    // Simulates: OmniSharp analyzing a solution and publishing diagnostics
+    // Simulates: the language server analyzing a solution and publishing diagnostics
     // file by file, as it does during initial load
     const store = new DiagnosticsStore("/Users/dev/MyProject/MyProject.sln");
 
-    // First batch: OmniSharp reports errors in Program.cs
+    // First batch: the language server reports errors in Program.cs
     store.handleDiagnostics(makeDiagParams(
       "file:///Users/dev/MyProject/Program.cs",
       [
@@ -97,7 +97,7 @@ describe("DiagnosticsStore — real-world scenarios", () => {
   });
 
   test("diagnostics update replaces previous batch for same file", () => {
-    // OmniSharp re-publishes all diagnostics for a file after each edit.
+    // the language server re-publishes all diagnostics for a file after each edit.
     // New publish should replace old, not accumulate.
     const store = new DiagnosticsStore("/test.sln");
 
@@ -122,7 +122,7 @@ describe("DiagnosticsStore — real-world scenarios", () => {
   });
 
   test("empty diagnostics publish clears file — simulates successful fix", () => {
-    // When all errors are fixed, OmniSharp publishes empty diagnostics array
+    // When all errors are fixed, the language server publishes empty diagnostics array
     const store = new DiagnosticsStore("/test.sln");
 
     store.handleDiagnostics(makeDiagParams(
@@ -131,7 +131,7 @@ describe("DiagnosticsStore — real-world scenarios", () => {
     ));
     expect(store.getAll().files).toHaveLength(1);
 
-    // User fixes the semicolon — OmniSharp publishes empty
+    // User fixes the semicolon — the language server publishes empty
     store.handleDiagnostics({ uri: "file:///src/Foo.cs", diagnostics: [] });
     expect(store.getAll().files).toHaveLength(0);
     expect(store.getAll().clean).toBe(true);
@@ -186,7 +186,7 @@ describe("DiagnosticsStore — real-world scenarios", () => {
   });
 
   test("updateCount tracks daemon activity for settle detection", () => {
-    // The verify_changes tool polls updateCount to detect when OmniSharp
+    // The verify_changes tool polls updateCount to detect when the language server
     // has finished re-analyzing. Each publish increments it.
     const store = new DiagnosticsStore("/test.sln");
     expect(store.getUpdateCount()).toBe(0);

@@ -1,16 +1,14 @@
 {
   "name": "vslsp",
-  "version": "1.9.1",
+  "version": "2.0.0",
   "description": "C#, Rust, and TypeScript LSP Diagnostics and Code Structure Tool for AI Agents",
   "module": "vslsp.ts",
   "type": "module",
   "private": true,
   "scripts": {
     "start": "bun run vslsp.ts",
-    "test": "bun test",
-    "release": "bun run scripts/release.ts",
-    "download-omnisharp": "bun run scripts/download-omnisharp.ts",
-    "postinstall": "bun run scripts/download-omnisharp.ts"
+    "test": "bun test ./tests",
+    "release": "bun run scripts/release.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",
