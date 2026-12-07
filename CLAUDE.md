@@ -372,9 +372,9 @@ bun build mcp.ts --compile --outfile vslsp-mcp
 # Type check only
 bun run tsc --noEmit
 
-# C# CSharpMapper
+# C# CSharpMapper (requires the .NET 11 SDK)
 dotnet publish tools/csharp-mapper/CSharpMapper.csproj -c Release \
-  -r osx-arm64 -p:PublishSingleFile=true --self-contained true -o /tmp/cm_out
+  -r osx-arm64 -o /tmp/cm_out
 
 # Rust RustMapper
 cargo build --release --manifest-path tools/rust-mapper/Cargo.toml
