@@ -6,7 +6,7 @@ import { log } from "../core/logger";
 /** The slice of LSPClient the coordinator needs — kept narrow so it can be faked in tests. */
 export interface PullClient {
   getDiagnosticRegistrations(): DiagnosticRegistration[];
-  pullDocumentDiagnostics(uri: string, identifier?: string): Promise<Diagnostic[]>;
+  pullDocumentDiagnostics(uri: string, identifier?: string, timeoutMs?: number): Promise<Diagnostic[]>;
   pullWorkspaceDiagnostics(
     identifier: string | undefined,
     previousResultIds: Array<{ uri: string; value: string }>,
@@ -70,6 +70,8 @@ export class PullDiagnosticsCoordinator implements DiagnosticsDriver {
   private workspaceResults = new Map<string, Map<string, Diagnostic[]>>();
   private workspaceResultIds = new Map<string, Map<string, string>>(); // identifier -> uri -> resultId
   private documentGeneration = new Map<string, number>();
+  private latestDocumentPull = new Map<string, Promise<void>>();
+  private failedDocuments = new Map<string, string>(); // uri -> unresolved failure
   private inFlight = 0;
   private workspaceRun: Promise<void> | null = null;
   private workspaceRerun: Promise<void> | null = null;
@@ -88,7 +90,22 @@ export class PullDiagnosticsCoordinator implements DiagnosticsDriver {
   }
 
   lastError(): string | null {
-    return this._lastError;
+    if (this._lastError) return this._lastError;
+    const [first] = this.failedDocuments.values();
+    return first ?? null;
+  }
+
+  /** Documents seen in workspace reports so far (0 after the first pass = nothing loaded). */
+  workspaceDocumentCount(): number {
+    const uris = new Set<string>();
+    for (const ids of this.workspaceResultIds.values()) for (const uri of ids.keys()) uris.add(uri);
+    for (const uri of this.workspaceResults.keys()) uris.add(uri);
+    return uris.size;
+  }
+
+  /** True while a workspace pass is running or queued. */
+  workspaceBusy(): boolean {
+    return this.workspaceRun !== null || this.workspaceRerun !== null;
   }
 
   /** Increments each time a workspace pass starts. */
@@ -121,35 +138,69 @@ export class PullDiagnosticsCoordinator implements DiagnosticsDriver {
     });
   }
 
-  /** Re-pull the given documents. Rejects if any provider failed (previous results are kept). */
+  /** Re-pull the given documents. Rejects if any could not be fully analyzed. */
   async refreshDocuments(uris: string[]): Promise<void> {
-    const identifiers = this.registered(false, this.options.documentIdentifiers);
-    const failures: string[] = [];
-    await this.track(async () => {
-      await Promise.all(uris.map(async (uri) => {
-        const generation = (this.documentGeneration.get(uri) ?? 0) + 1;
-        this.documentGeneration.set(uri, generation);
-        const previous = this.documentResults.get(uri);
-        const next = new Map<string, Diagnostic[]>();
-        await Promise.all(identifiers.map(async (identifier) => {
-          try {
-            next.set(identifier, await this.client.pullDocumentDiagnostics(uri, identifier));
-          } catch (e) {
-            failures.push(`${uri} [${identifier}]: ${e instanceof Error ? e.message : String(e)}`);
-            const kept = previous?.get(identifier);
-            if (kept) next.set(identifier, kept);
-          }
-        }));
-        if (this.documentGeneration.get(uri) !== generation) return; // superseded by a newer pull
-        this.documentResults.set(uri, next);
-        this.publish(uri);
-      }));
-    });
+    const results = await this.track(() => Promise.allSettled(uris.map((uri) => this.refreshDocument(uri))));
+    const failures = results
+      .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+      .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
     if (failures.length > 0) {
-      const message = `Diagnostics pull failed for ${failures.length} provider(s): ${failures.slice(0, 3).join("; ")}`;
+      const message = `Diagnostics pull failed: ${failures.slice(0, 3).join("; ")}`;
       log("warn", "document diagnostic pull failed", { message });
       throw new PullFailedError(message);
     }
+  }
+
+  /**
+   * One document. The outcome a caller sees is the outcome of the generation that publishes:
+   * a superseded pull waits for (and reports) its replacement instead of its own discarded result.
+   */
+  private refreshDocument(uri: string): Promise<void> {
+    const generation = (this.documentGeneration.get(uri) ?? 0) + 1;
+    this.documentGeneration.set(uri, generation);
+    const run = (async () => {
+      const identifiers = this.registered(false, this.options.documentIdentifiers);
+      const next = new Map<string, Diagnostic[]>();
+      const failures: string[] = [];
+      await Promise.all(identifiers.map(async (identifier) => {
+        try {
+          next.set(identifier, await this.client.pullDocumentDiagnostics(uri, identifier, this.options.workspaceTimeoutMs));
+        } catch (e) {
+          failures.push(`${uri} [${identifier}]: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }));
+
+      if (this.documentGeneration.get(uri) !== generation) {
+        // Superseded: adopt the newer pull's outcome (it may already have settled)
+        const newer = this.latestDocumentPull.get(uri);
+        if (newer) return newer;
+        const failure = this.failedDocuments.get(uri);
+        if (failure) throw new PullFailedError(failure);
+        return;
+      }
+
+      if (failures.length > 0) {
+        const previous = this.documentResults.get(uri);
+        if (previous) {
+          // Keep last good results for the failed providers; ownership was already transferred.
+          for (const [identifier, items] of previous) if (!next.has(identifier)) next.set(identifier, items);
+          this.documentResults.set(uri, next);
+          this.publish(uri);
+        }
+        // No previous document results: ownership stays with the workspace results.
+        this.failedDocuments.set(uri, failures.join("; "));
+        throw new PullFailedError(failures.join("; "));
+      }
+
+      this.failedDocuments.delete(uri);
+      this.documentResults.set(uri, next);
+      this.publish(uri);
+    })();
+    this.latestDocumentPull.set(uri, run);
+    run.catch(() => {}).finally(() => {
+      if (this.latestDocumentPull.get(uri) === run) this.latestDocumentPull.delete(uri);
+    });
+    return run;
   }
 
   /**
@@ -179,12 +230,17 @@ export class PullDiagnosticsCoordinator implements DiagnosticsDriver {
     return this.workspaceRerun;
   }
 
-  /** A document stopped being open: its diagnostics now come from the workspace cache. */
-  documentClosed(uri: string): void {
+  /**
+   * A document stopped being open: its diagnostics come from the workspace cache again. That cache
+   * predates the open period; pass refresh when other files may have changed meanwhile.
+   */
+  documentClosed(uri: string, opts: { refresh: boolean } = { refresh: true }): void {
     const fileUri = toUri(uri);
     this.documentResults.delete(fileUri);
+    this.failedDocuments.delete(fileUri);
     this.documentGeneration.set(fileUri, (this.documentGeneration.get(fileUri) ?? 0) + 1);
     this.publish(fileUri);
+    if (opts.refresh) this.refreshWorkspace().catch(() => {});
   }
 
   private async runWorkspacePass(): Promise<void> {

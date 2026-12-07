@@ -1,13 +1,14 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import { readFileSync } from "fs";
 import { join } from "path";
-import { getLanguageConfig } from "../../src/core/language";
+import { getLanguageConfig, csharpServerEnv } from "../../src/core/language";
 import { resolveCSharpLanguageServer } from "../../src/core/defaults";
 import { DiagnosticsStore } from "../../src/diagnostics/store";
 import { startLanguageSession, type LanguageSession } from "../../src/diagnostics/session";
 import type { PullDiagnosticsCoordinator } from "../../src/diagnostics/pull";
 import { readSymbol } from "../../src/diagnostics/read-symbol";
-import { verifyChanges } from "../../src/diagnostics/verify";
+import { verifyChanges, pullAnalyzer } from "../../src/diagnostics/verify";
+import { Mutex } from "../../src/core/mutex";
 
 // Real Roslyn language server against a tiny net10.0 / C# 14 solution.
 // Skipped when roslyn-language-server isn't installed.
@@ -112,13 +113,13 @@ describe.skipIf(!available)("Roslyn language server session (integration)", () =
       { path: USAGE, content: usage.replace("Greeter.Greet(", "Greeter.Welcome(") },
     ];
     for (const ordered of [changes, [...changes].reverse()]) {
-      const result = await verifyChanges(session.client, coordinator, store, ordered);
+      const result = await verifyChanges(new Mutex(), session.client, pullAnalyzer(coordinator), store, ordered);
       expect(result.summary.errors).toBe(0);
       expect(result.reverted).toBe(true);
     }
 
     // Only one side renamed: the dependent breaks
-    const half = await verifyChanges(session.client, coordinator, store, [changes[0]!]);
+    const half = await verifyChanges(new Mutex(), session.client, pullAnalyzer(coordinator), store, [changes[0]!]);
     expect(half.summary.errors).toBe(0); // Greeter itself is fine; Usage isn't part of this dry run
     expect(session.client.isOpen(GREETER)).toBe(true); // was open before (earlier tests)
     expect(session.client.getOpenText(GREETER)).toBe(greeter);
@@ -165,6 +166,23 @@ describe.skipIf(!available)("Roslyn language server session (integration)", () =
 });
 
 describe.skipIf(!available)("Roslyn session failure modes", () => {
+  test("a workspace that loads zero projects fails startup instead of reporting clean", async () => {
+    // No dotnet on PATH and no DOTNET_ROOT to fall back on: the server starts but loads nothing
+    const env = { ...process.env, PATH: "/usr/bin:/bin", DOTNET_ROOT: process.env.DOTNET_ROOT };
+    const config = { ...getLanguageConfig("csharp"), serverEnv: () => ({ ...env, PATH: "/usr/bin:/bin" }) };
+    await expect(
+      startLanguageSession(config, SLN, new DiagnosticsStore(SLN), { readyTimeoutMs: 120_000 })
+    ).rejects.toThrow("loaded no source files");
+  }, 150_000);
+
+  test("csharpServerEnv puts DOTNET_ROOT on PATH when dotnet is missing from it", () => {
+    const root = process.env.DOTNET_ROOT;
+    if (!root) return;
+    const env = csharpServerEnv({ PATH: "/usr/bin:/bin", DOTNET_ROOT: root });
+    expect(env.PATH!.split(":")[0]).toBe(root);
+    expect(csharpServerEnv({ PATH: `${root}:/usr/bin`, DOTNET_ROOT: root }).PATH).toBe(`${root}:/usr/bin`);
+  });
+
   test("a server that dies during startup fails the session instead of hanging", async () => {
     const config = { ...getLanguageConfig("csharp"), resolveServerBinary: () => "/usr/bin/false" };
     const started = Date.now();

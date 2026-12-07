@@ -1,5 +1,6 @@
 import type { DiagnosticsResult } from "../core/types";
 import { calculateSummary, matchFilePath } from "../core/types";
+import type { Mutex } from "../core/mutex";
 import type { DiagnosticsStore } from "./store";
 import type { PullDiagnosticsCoordinator } from "./pull";
 
@@ -9,6 +10,16 @@ export interface VerifyClient {
   getOpenText(uri: string): string | undefined;
   didChange(uri: string, content: string): Promise<void>;
   didClose(uri: string): Promise<void>;
+}
+
+/** How diagnostics are brought up to date inside a dry run — differs for pull vs push servers. */
+export interface VerifyAnalyzer {
+  /** Called before any edit; returns whether background analysis overlapped the dry run. */
+  begin(): () => boolean;
+  /** Diagnostics for `paths` are current for the applied edits when this resolves. */
+  analyze(paths: string[], timeoutMs: number): Promise<void>;
+  /** Documents are back in their prior state; reconcile the store. */
+  restored(reopened: string[], closed: string[], overlapped: boolean): Promise<void>;
 }
 
 export interface VerifyChange {
@@ -22,29 +33,67 @@ export interface VerifyResult extends DiagnosticsResult {
   revert_errors?: string[];
 }
 
-let queue: Promise<unknown> = Promise.resolve();
+/** Pull servers: exact per-file analysis; workspace cache stays valid unless a pass overlapped. */
+export function pullAnalyzer(coordinator: PullDiagnosticsCoordinator): VerifyAnalyzer {
+  return {
+    begin() {
+      const busyAtStart = coordinator.workspaceBusy();
+      const epoch = coordinator.workspaceEpoch();
+      return () => busyAtStart || coordinator.workspaceEpoch() !== epoch;
+    },
+    analyze: (paths) => coordinator.afterChange(paths, { workspace: false }),
+    async restored(reopened, closed, overlapped) {
+      for (const path of closed) coordinator.documentClosed(path, { refresh: false });
+      if (reopened.length > 0) await coordinator.afterChange(reopened, { workspace: false });
+      // A workspace pass that ran during the dry run saw the proposed edits in other files.
+      if (overlapped) coordinator.refreshWorkspace().catch(() => {});
+    },
+  };
+}
+
+/** Push servers publish asynchronously: wait until the store stops changing. */
+export function pushAnalyzer(store: DiagnosticsStore, settleMs: number): VerifyAnalyzer {
+  const settle = async (timeoutMs: number) => {
+    const start = store.getUpdateCount();
+    const deadline = Date.now() + timeoutMs;
+    let last = start;
+    let lastChange = Date.now();
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100));
+      const count = store.getUpdateCount();
+      if (count !== last) { last = count; lastChange = Date.now(); }
+      if (last !== start && Date.now() - lastChange >= settleMs) return;
+    }
+  };
+  return {
+    begin: () => () => false,
+    analyze: (_paths, timeoutMs) => settle(timeoutMs),
+    restored: () => settle(Math.max(settleMs * 2, 1000)),
+  };
+}
 
 /**
- * Dry-run compile: apply every change in memory, pull diagnostics for all changed files against
- * that complete snapshot, then restore each document to exactly its prior state (open with its
- * previous text, or closed). Serialized: concurrent verifications would see each other's edits.
+ * Dry-run compile: apply every change in memory, analyze the complete proposed snapshot, then
+ * restore each document to exactly its prior state (open with its previous text, or closed).
+ * Runs under the daemon-wide lock so no other edit, file-watcher event or fresh read interleaves.
  */
 export function verifyChanges(
+  lock: Mutex,
   client: VerifyClient,
-  coordinator: PullDiagnosticsCoordinator,
+  analyzer: VerifyAnalyzer,
   store: DiagnosticsStore,
   changes: VerifyChange[],
+  timeoutMs: number = 30_000,
 ): Promise<VerifyResult> {
-  const run = queue.then(() => runVerify(client, coordinator, store, changes));
-  queue = run.catch(() => {});
-  return run;
+  return lock.run(() => runVerify(client, analyzer, store, changes, timeoutMs));
 }
 
 async function runVerify(
   client: VerifyClient,
-  coordinator: PullDiagnosticsCoordinator,
+  analyzer: VerifyAnalyzer,
   store: DiagnosticsStore,
   changes: VerifyChange[],
+  timeoutMs: number,
 ): Promise<VerifyResult> {
   // Last change wins for duplicate paths
   const byPath = new Map(changes.map((c) => [c.path, c.content]));
@@ -54,13 +103,13 @@ async function runVerify(
     wasOpen: client.isOpen(path),
     text: client.getOpenText(path),
   }));
-  const epochBefore = coordinator.workspaceEpoch();
+  const overlapped = analyzer.begin();
 
   let result: DiagnosticsResult | undefined;
   let failure: unknown;
   try {
     for (const [path, content] of byPath) await client.didChange(path, content);
-    await coordinator.afterChange(paths, { workspace: false });
+    await analyzer.analyze(paths, timeoutMs);
     result = snapshot(store, paths);
   } catch (e) {
     failure = e;
@@ -68,6 +117,7 @@ async function runVerify(
 
   const revertErrors: string[] = [];
   const reopened: string[] = [];
+  const closed: string[] = [];
   for (const original of originals) {
     try {
       if (original.wasOpen && original.text !== undefined) {
@@ -75,23 +125,24 @@ async function runVerify(
         reopened.push(original.path);
       } else {
         await client.didClose(original.path);
-        coordinator.documentClosed(original.path);
+        closed.push(original.path);
       }
     } catch (e) {
       revertErrors.push(`${original.path}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
-  if (reopened.length > 0) {
-    await coordinator.afterChange(reopened, { workspace: false }).catch((e) => {
-      revertErrors.push(`re-analysis after revert: ${e instanceof Error ? e.message : String(e)}`);
-    });
-  }
-  // A workspace pass that ran during the dry run saw the proposed edits in other files' results.
-  if (coordinator.workspaceEpoch() !== epochBefore) {
-    coordinator.refreshWorkspace().catch(() => {});
+  try {
+    await analyzer.restored(reopened, closed, overlapped());
+  } catch (e) {
+    revertErrors.push(`re-analysis after revert: ${e instanceof Error ? e.message : String(e)}`);
   }
 
-  if (failure) throw failure;
+  if (failure) {
+    const message = failure instanceof Error ? failure.message : String(failure);
+    throw new Error(
+      revertErrors.length > 0 ? `${message}; rollback also failed: ${revertErrors.join("; ")}` : message
+    );
+  }
   return {
     ...result!,
     verified_files: paths,

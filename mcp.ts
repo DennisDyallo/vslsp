@@ -3,7 +3,6 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { readFileSync } from "fs";
 import { DiagnosticsCollector } from "./src/diagnostics/collector";
 import { query, status, notify, stop, findSymbol, findUsages, verifyRemote, readSymbolRemote } from "./src/diagnostics/client";
 import { map } from "./src/code-mapping/mapper";
@@ -196,7 +195,8 @@ function toTextFormat(data: any): string {
   function walkText(members: any[], indent: string) {
     for (const m of members ?? []) {
       const doc = m.docString ? ` // ${m.docString}` : "";
-      lines.push(`${indent}[${m.type}] ${m.signature} :${m.lineNumber}${doc}`);
+      const range = m.endLineNumber > m.lineNumber ? `${m.lineNumber}-${m.endLineNumber}` : `${m.lineNumber}`;
+      lines.push(`${indent}[${m.type}] ${m.signature} :${range}${doc}`);
       if (m.children?.length) walkText(m.children, indent + "  ");
     }
   }
@@ -344,15 +344,6 @@ function filterDiagnosticsImpl(result: any, minSeverity?: string, limit?: number
   }
 
   return { ...result, summary, files: filteredFiles, clean: summary.errors === 0 };
-}
-
-// Concurrency guard for verify_changes — prevents parallel calls from corrupting daemon state
-let verifyLockChain: Promise<void> = Promise.resolve();
-function acquireVerifyLock(): Promise<() => void> {
-  let release: () => void;
-  const prev = verifyLockChain;
-  verifyLockChain = new Promise((r) => { release = r; });
-  return prev.then(() => release!);
 }
 
 /** Validate that exactly one manifest path (solution, manifest, or project) is provided. */
@@ -605,7 +596,10 @@ server.registerTool(
       "oversized responses are truncated with a warning field.",
     inputSchema: {
       path: z.string().describe("Absolute path to directory or file to analyze"),
-      format: z.enum(["text", "json", "yaml"]).optional().default("json").describe("Output format. Always respected — depth, file_filter, and max_files apply to all formats."),
+      format: z.enum(["text", "json", "yaml"]).optional().default("json").describe(
+        "Output format. Always respected — depth, file_filter, and max_files apply to all formats. " +
+        "'text' is ~4x smaller than JSON (one line per member: [Kind] signature :startLine-endLine // doc) — prefer it for reading."
+      ),
       language: z.enum(["csharp", "rust", "typescript"]).optional().describe(
         "Language to analyze. Auto-detected from file extensions if omitted. " +
         "Auto-detection may silently return 0 files — pass explicitly for reliable results."
@@ -887,7 +881,9 @@ server.registerTool(
     title: "Verify Changes (Dry Run)",
     description:
       "Dry-run: send proposed code to the daemon WITHOUT writing to disk. " +
-      "Returns compilation diagnostics for the proposed state, then reverts. " +
+      "All files are applied together, diagnostics for them are computed against that complete " +
+      "snapshot, then every file is restored to its prior state (reverted:false + revert_errors if not). " +
+      "Errors the change causes in OTHER files are not included — write, notify_file_changed, then get_diagnostics for those. " +
       "Works for C#, TypeScript, and Rust projects. " +
       "Supports multiple files for cross-file refactorings. " +
       "REQUIRES a running daemon (call start_daemon first). " +
@@ -910,70 +906,14 @@ server.registerTool(
     },
   },
   async ({ changes, settle_ms, timeout_ms, port }) => {
-    // Pull-mode daemons (C#) run the dry run as one daemon-side transaction:
-    // apply all edits, analyze the complete snapshot, restore exact prior state.
+    // One daemon-side transaction: apply all edits, analyze the complete proposed snapshot,
+    // restore each document's exact prior state. reverted:false + revert_errors if rollback failed.
     try {
-      if ((await status(port)).diagnosticsMode === "pull") {
-        log("info", "verify_changes", { files: changes.map(c => c.file).join(", "), mode: "pull" });
-        return ok(await verifyRemote(port, changes));
-      }
+      log("info", "verify_changes", { files: changes.map(c => c.file).join(", ") });
+      return ok(await verifyRemote(port, changes, { timeoutMs: timeout_ms, settleMs: settle_ms }));
     } catch (e) {
       log("error", "tool error", { tool: "verify_changes", message: e instanceof Error ? e.message : String(e) });
       return err(enrichError(e));
-    }
-
-    const release = await acquireVerifyLock();
-    const paths: string[] = [];
-    try {
-      log("info", "verify_changes", { files: changes.map(c => c.file).join(", ") });
-      // 1. Apply each change via in-memory notify (didChange). Pull-mode daemons re-analyze the
-      //    changed files before responding; no workspace pass since we only report these files.
-      for (const c of changes) {
-        await notify({ port, file: c.file, content: c.content, workspace: false });
-        paths.push(c.file);
-      }
-
-      // 2. Push-mode servers publish asynchronously: wait for them to settle
-      await waitForSettle(port, settle_ms, timeout_ms);
-
-      // 3. Query diagnostics
-      const result = await query({ port, summary: false });
-
-      // 4. Revert: send disk content back via didChange
-      for (const filePath of paths) {
-        try {
-          const diskContent = readFileSync(filePath, "utf-8");
-          await notify({ port, file: filePath, content: diskContent, workspace: false });
-        } catch {
-          // File may not exist on disk (new file) — the server reconciles on next didSave
-        }
-      }
-
-      // 5. Filter result to only changed files
-      const data = result.data;
-      if (data.files) {
-        data.files = data.files.filter((f: any) =>
-          paths.some((p) => matchFilePath(f.path, p))
-        );
-        data.summary = calculateSummary(data.files);
-        data.clean = data.summary.errors === 0;
-      }
-
-      return ok({ ...data, verified_files: paths, reverted: true });
-    } catch (e) {
-      // Best-effort revert: restore disk content for any files applied before the failure
-      for (const filePath of paths) {
-        try {
-          const diskContent = readFileSync(filePath, "utf-8");
-          await notify({ port, file: filePath, content: diskContent, workspace: false });
-        } catch {
-          // Ignore — daemon may not be running; the server reconciles on next didSave
-        }
-      }
-      log("error", "tool error", { tool: "verify_changes", message: e instanceof Error ? e.message : String(e) });
-      return err(e instanceof Error ? e.message : String(e));
-    } finally {
-      release();
     }
   }
 );

@@ -412,7 +412,7 @@ fn field_to_member(field: &syn::Field, idx: usize) -> CodeMember {
             .ident
             .as_ref()
             .map(|i| span_line(i.span()))
-            .unwrap_or(0),
+            .unwrap_or_else(|| field.span().start().line), // tuple fields have no ident
         end_line_number: field.span().end().line,
         is_static: false,
         visibility: vis,

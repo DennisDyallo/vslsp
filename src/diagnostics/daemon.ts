@@ -3,6 +3,7 @@ import { resolve, dirname, join, basename } from "path";
 import { DiagnosticsStore } from "./store";
 import { createHttpServer, type DaemonState } from "./http";
 import { startLanguageSession, type LanguageSession } from "./session";
+import { Mutex } from "../core/mutex";
 import { type DaemonLanguage, getLanguageConfig } from "../core/language";
 
 // Large solutions (restore + design-time build) can take minutes on a cold start.
@@ -32,7 +33,8 @@ export async function serve(options: ServeOptions): Promise<void> {
   const state: DaemonState = { phase: "loading", client: null, driver: null, startedAt: Date.now() };
 
   // HTTP comes up first so callers can observe loading progress and startup failures.
-  const server = createHttpServer({ port: options.port, state, store, solutionPath: manifestPath });
+  const lock = new Mutex();
+  const server = createHttpServer({ port: options.port, state, store, solutionPath: manifestPath, lock });
   console.error(`[vslsp] HTTP server listening on http://127.0.0.1:${options.port}`);
 
   let session: LanguageSession;
@@ -63,9 +65,10 @@ export async function serve(options: ServeOptions): Promise<void> {
   console.error(`[vslsp] Initial analysis complete. Files with diagnostics: ${store.getSummary().fileCount}`);
 
   const onSourceChanged = (path: string) => {
-    client.didSave(path)
-      .then(() => driver.afterChange([path], { workspace: true }))
-      .catch((err) => console.error(`[vslsp] Error notifying change: ${err}`));
+    lock.run(async () => {
+      await client.didSave(path);
+      await driver.afterChange([path], { workspace: true });
+    }).catch((err) => console.error(`[vslsp] Error notifying change: ${err}`));
   };
 
   // Start recursive file watcher for source files in project directory

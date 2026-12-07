@@ -49,7 +49,7 @@ Without a daemon, `get_code_structure` members carry `lineNumber..endLineNumber`
 `get_code_structure` returns full AST output — filter it or it will be enormous.
 
 ```
-get_code_structure({ path: "/path/to/project", depth: "signatures", max_files: 20 })
+get_code_structure({ path: "/path/to/project", language: "csharp", depth: "signatures", format: "text", file_filter: "src/Core/**" })
 ```
 
 Use `depth: "signatures"` (types + method names, ~10x smaller than `full`).
@@ -218,7 +218,7 @@ get_code_structure(path, language?, depth?, file_filter?, max_files?, format?, v
                "full"       — complete recursive output (use only for single files)
   file_filter: glob pattern — e.g. "src/Core/**", "**/*.service.ts"
   max_files:   cap results at N files — use 10–20 for an overview
-  format:      "json" (default) | "text" | "yaml" — ignored when filters are set
+  format:      "json" (default) | "text" | "yaml" — "text" is ~4x smaller: one line per member with :start-end
   visibility:  "public" (default) | "all" — C# only
                "public"  — public/internal members only (API surface)
                "all"     — includes private/protected — use for debugging internal classes

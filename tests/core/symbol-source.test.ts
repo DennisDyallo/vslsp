@@ -73,6 +73,14 @@ describe("findDeclaration", () => {
     expect(findDeclaration(SYMBOLS, { line: 3, character: 14 })?.symbol.name).toBe("Greeter");
   });
 
+  test("ranges are half-open: the end position belongs to what follows", () => {
+    const sameLine: DocSymbol[] = [
+      { name: "A", kind: 6, range: range(0, 0, 0, 10), selectionRange: range(0, 5, 0, 6) },
+      { name: "B", kind: 6, range: range(0, 10, 0, 20), selectionRange: range(0, 15, 0, 16) },
+    ];
+    expect(findDeclaration(sameLine, { line: 0, character: 10 })?.symbol.name).toBe("B");
+  });
+
   test("position outside every symbol returns undefined", () => {
     expect(findDeclaration(SYMBOLS, { line: 0, character: 0 })).toBeUndefined();
   });
@@ -105,6 +113,17 @@ describe("renderSymbolSource", () => {
     expect(out.source.split("\n")[0]).toContain("/// <summary>Say hi.");
     expect(out.source).toContain("return name;");
     expect(out.source.trimEnd().endsWith("}")).toBe(true);
+  });
+
+  test("two declarations on one line: only the requested one is returned", () => {
+    const text = "    int A() => 1; int B() => 2;";
+    const b: DocSymbol = { name: "B", kind: 6, range: range(0, 18, 0, 31), selectionRange: range(0, 22, 0, 23) };
+    expect(renderSymbolSource(text, b, { maxLines: 10 }).source).toBe("int B() => 2;");
+    const a: DocSymbol = { name: "A", kind: 6, range: range(0, 4, 0, 17), selectionRange: range(0, 8, 0, 9) };
+    expect(renderSymbolSource(text, a, { maxLines: 10 }).source).toBe("    int A() => 1;");
+    const middle = "x(); int M() => 3; y();";
+    const m: DocSymbol = { name: "M", kind: 6, range: range(0, 5, 0, 18), selectionRange: range(0, 9, 0, 10) };
+    expect(renderSymbolSource(middle, m, { maxLines: 10 }).source).toBe("int M() => 3;");
   });
 
   test("oversized symbols are truncated and list their members as an outline", () => {
@@ -146,6 +165,14 @@ describe("rankSymbols", () => {
     expect(rankSymbols(syms, "ApduCommand").map((s) => s.name)).toEqual([
       "ApduCommand", "ApduCommand", "apducommand", "ApduCommandFactory", "Configure_UsesCommandChaining",
     ]);
+  });
+
+  test("container filter matches whole names, not substrings", () => {
+    const widgets = [
+      { name: "Run", containerName: "in OtherWidget (project X)" },
+      { name: "Run", containerName: "in Widget (project X)" },
+    ];
+    expect(rankSymbols(widgets, "Run", "A.Widget").map((s) => s.containerName)).toEqual(["in Widget (project X)"]);
   });
 
   test("container filter keeps only symbols whose container mentions it", () => {

@@ -288,6 +288,53 @@ describe("PullDiagnosticsCoordinator", () => {
     expect(store.getByFile("/repo/B.cs").summary.errors).toBe(1);
   });
 
+  test("a failed FIRST document pull leaves workspace results in charge (known errors are not erased)", async () => {
+    const client = new FakeClient();
+    const store = new DiagnosticsStore("/repo/X.sln");
+    const coordinator = makeCoordinator(client, store);
+    client.workspaceReports = [{ uri: A, kind: "full", resultId: "1", items: [diag("known error")] }];
+    await coordinator.refreshWorkspace();
+
+    client.pullDocumentDiagnostics = async (uri) => { client.open.add(uri); throw new Error("timed out"); };
+    await expect(coordinator.refreshDocuments([A])).rejects.toThrow("timed out");
+
+    expect(store.getByFile("/repo/A.cs").summary.errors).toBe(1);
+    expect(coordinator.lastError()).toContain("timed out"); // fresh reads carry a warning
+  });
+
+  test("a superseded pull reports the outcome of the pull that actually published", async () => {
+    const client = new FakeClient();
+    const store = new DiagnosticsStore("/repo/X.sln");
+    const coordinator = makeCoordinator(client, store);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let call = 0;
+    client.pullDocumentDiagnostics = async (uri) => {
+      client.open.add(uri);
+      const mine = ++call;
+      if (mine <= 2) { await gate; return []; } // older pull would succeed…
+      throw new Error("newer pull failed");     // …but the newer one is what publishes
+    };
+
+    const older = coordinator.refreshDocuments([A]);
+    const newer = coordinator.refreshDocuments([A]);
+    await expect(newer).rejects.toThrow("newer pull failed");
+    release();
+    await expect(older).rejects.toThrow("newer pull failed");
+  });
+
+  test("closing schedules a workspace refresh by default (the cache predates the open period)", async () => {
+    const client = new FakeClient();
+    const coordinator = makeCoordinator(client, new DiagnosticsStore("/repo/X.sln"));
+    coordinator.documentClosed(A);
+    await coordinator.idle();
+    expect(client.workspaceCalls.length).toBe(1);
+
+    coordinator.documentClosed(A, { refresh: false });
+    await coordinator.idle();
+    expect(client.workspaceCalls.length).toBe(1);
+  });
+
   test("closing a document republishes its workspace results", async () => {
     const client = new FakeClient();
     const store = new DiagnosticsStore("/repo/X.sln");
@@ -298,7 +345,7 @@ describe("PullDiagnosticsCoordinator", () => {
     expect(store.getByFile("/repo/A.cs").summary.errors).toBe(0);
 
     client.open.delete(A);
-    coordinator.documentClosed(A);
+    coordinator.documentClosed(A, { refresh: false });
 
     expect(store.getByFile("/repo/A.cs").summary.errors).toBe(1);
   });

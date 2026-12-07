@@ -43,8 +43,9 @@ export interface SymbolSource {
 function contains(range: Range, pos: Position): boolean {
   const afterStart = pos.line > range.start.line ||
     (pos.line === range.start.line && pos.character >= range.start.character);
+  // Half-open: the end position is the first character after the declaration
   const beforeEnd = pos.line < range.end.line ||
-    (pos.line === range.end.line && pos.character <= range.end.character);
+    (pos.line === range.end.line && pos.character < range.end.character);
   return afterStart && beforeEnd;
 }
 
@@ -74,9 +75,15 @@ export function includeLeadingComments(lines: string[], line: number): number {
 
 export function renderSymbolSource(text: string, symbol: DocSymbol, opts: { maxLines: number }): SymbolSource {
   const lines = text.split(/\r\n|\r|\n/);
-  const first = includeLeadingComments(lines, symbol.range.start.line);
-  const last = Math.min(symbol.range.end.line, lines.length - 1);
+  const { start, end } = symbol.range;
+  const last = Math.min(end.line, lines.length - 1);
+  // Whole lines (keeps indentation and doc comments) unless other code shares the first/last line
+  const sharedStart = (lines[start.line] ?? "").slice(0, start.character).trim() !== "";
+  const sharedEnd = end.line <= last && (lines[end.line] ?? "").slice(end.character).trim() !== "";
+  const first = sharedStart ? start.line : includeLeadingComments(lines, start.line);
   const span = lines.slice(first, last + 1);
+  if (sharedEnd) span[span.length - 1] = span[span.length - 1]!.slice(0, end.character);
+  if (sharedStart) span[0] = span[0]!.slice(start.character);
   const truncated = span.length > opts.maxLines;
 
   return {
@@ -121,8 +128,10 @@ export function rankSymbols<T extends { name: string; containerName?: string }>(
     s.name.toLowerCase() === lower ? 1 :
     s.name.toLowerCase().startsWith(lower) ? 2 : 3;
   const lastSegment = container?.split(/::|\./).pop();
+  const escaped = lastSegment?.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const wholeWord = escaped ? new RegExp(`(^|[^\\w])${escaped}($|[^\\w])`) : undefined;
   return symbols
-    .filter((s) => !lastSegment || (s.containerName ?? "").includes(lastSegment))
+    .filter((s) => !wholeWord || wholeWord.test(s.containerName ?? ""))
     .map((s, i) => ({ s, i, t: tier(s) }))
     .sort((a, b) => a.t - b.t || a.i - b.i)
     .map(({ s }) => s);

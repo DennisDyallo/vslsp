@@ -48,8 +48,10 @@ class Program
         bool singleFile = File.Exists(rootPath);
         var projects = singleFile
             ? new List<string>()
-            : Directory.GetFiles(rootPath, "*.csproj", SearchOption.AllDirectories)
-                       .Where(f => !IsExcludedPath(rootPath, f))
+            : EnumerateFiles(rootPath, "*.csproj")
+                       // several .csproj in one directory share its sources — scan the directory once
+                       .GroupBy(f => Path.GetDirectoryName(f)!)
+                       .Select(g => g.OrderBy(f => f, StringComparer.Ordinal).First())
                        .ToList();
         // Directories of every project: files belong to their nearest project only
         var projectDirs = projects.Select(p => Path.GetDirectoryName(p)!).ToHashSet();
@@ -77,8 +79,8 @@ class Program
 
             IEnumerable<string> files = singleFile
                 ? new[] { rootPath }
-                : Directory.GetFiles(projectDir, "*.cs", SearchOption.AllDirectories)
-                           .Where(f => !IsExcludedPath(projectDir, f) && !BelongsToNestedProject(projectDir, f, projectDirs));
+                : EnumerateFiles(projectDir, "*.cs")
+                           .Where(f => !BelongsToNestedProject(projectDir, f, projectDirs));
 
             var codebaseMap = new List<FileNode>();
 
@@ -89,7 +91,9 @@ class Program
                     var code = File.ReadAllText(file);
                     var tree = CSharpSyntaxTree.ParseText(code);
                     var root = tree.GetRoot();
-                    var collector = new StructureCollector(Path.GetRelativePath(projectDir, file), filterVisibility: visibility != "all");
+                    // Paths relative to the requested root: unique across projects and matchable by file_filter globs
+                    string displayPath = singleFile ? Path.GetFileName(file) : Path.GetRelativePath(rootPath, file);
+                    var collector = new StructureCollector(displayPath, filterVisibility: visibility != "all");
                     collector.Visit(root);
                     if (collector.RootNode.Members.Any())
                         codebaseMap.Add(collector.RootNode);
@@ -152,12 +156,32 @@ class Program
     }
 
     /// Build output (bin/, obj/) and hidden directories (.git, .claude worktrees, .vs…) are never source.
-    static bool IsExcludedPath(string root, string file)
+    static bool IsExcludedDirectory(string name)
+        => name is "bin" or "obj" or "node_modules" || name.StartsWith('.');
+
+    /// Recursive file search that prunes excluded directories instead of descending into them.
+    static IEnumerable<string> EnumerateFiles(string root, string pattern)
     {
-        var relative = Path.GetRelativePath(root, file);
-        var segments = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return segments.Take(segments.Length - 1)
-                       .Any(s => s is "bin" or "obj" || (s.StartsWith('.') && s is not "." and not ".."));
+        var pending = new Stack<string>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            string[] files, subdirs;
+            try
+            {
+                files = Directory.GetFiles(dir, pattern);
+                subdirs = Directory.GetDirectories(dir);
+            }
+            catch (Exception e) when (e is UnauthorizedAccessException or IOException)
+            {
+                Console.Error.WriteLine($"Skipping unreadable directory {dir}: {e.Message}");
+                continue;
+            }
+            foreach (var f in files) yield return f;
+            foreach (var d in subdirs)
+                if (!IsExcludedDirectory(Path.GetFileName(d))) pending.Push(d);
+        }
     }
 
     /// True if `file` sits under a different project nested inside `projectDir`.

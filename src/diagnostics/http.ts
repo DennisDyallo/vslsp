@@ -2,7 +2,8 @@ import type { Server } from "bun";
 import type { LSPClient } from "../core/lsp-client";
 import type { DiagnosticsStore } from "./store";
 import { PullDiagnosticsCoordinator, type DiagnosticsDriver } from "./pull";
-import { verifyChanges } from "./verify";
+import { verifyChanges, pullAnalyzer, pushAnalyzer } from "./verify";
+import { Mutex } from "../core/mutex";
 import { readSymbol, searchSymbols } from "./read-symbol";
 import { existsSync } from "fs";
 import { fileURLToPath } from "url";
@@ -24,6 +25,11 @@ export interface HttpServerOptions {
   solutionPath: string;
   /** Invoked by POST /stop after the response is sent. Default: exit the process. */
   onStop?: () => void;
+  /**
+   * Serializes everything that mutates or snapshots document state (edits, dry runs,
+   * navigation opens, fresh reads, file-watcher events). Share it with the file watcher.
+   */
+  lock?: Mutex;
 }
 
 class NotReadyError extends Error {}
@@ -32,6 +38,7 @@ class StillAnalyzingError extends Error {}
 export function createHttpServer(options: HttpServerOptions) {
   const { port, state, store, solutionPath } = options;
   const onStop = options.onStop ?? (() => process.exit(0));
+  const lock = options.lock ?? new Mutex();
 
   const live = (): { client: LSPClient; driver: DiagnosticsDriver } => {
     if (state.phase !== "ready" || !state.client || !state.driver) {
@@ -68,6 +75,9 @@ export function createHttpServer(options: HttpServerOptions) {
   return Bun.serve({
     hostname: "127.0.0.1",
     port,
+    // Fresh reads and dry runs can legitimately take minutes on large solutions; Bun's default
+    // 10s idle timeout would reset the connection first. 255s is Bun's maximum.
+    idleTimeout: 255,
     async fetch(req) {
       const url = new URL(req.url);
       const path = url.pathname;
@@ -97,39 +107,51 @@ export function createHttpServer(options: HttpServerOptions) {
 
         // GET /diagnostics
         if (method === "GET" && path === "/diagnostics") {
-          const { driver } = live();
-          await awaitFresh(url, driver);
-          const file = url.searchParams.get("file");
-          const result = file ? store.getByFile(file) : store.getAll();
-          return Response.json(withWarning(result, driver));
+          const read = async () => {
+            await awaitFresh(url, live().driver);
+            const { driver } = live(); // the server may have died while we waited
+            const file = url.searchParams.get("file");
+            const result = file ? store.getByFile(file) : store.getAll();
+            return Response.json(withWarning(result, driver));
+          };
+          return await (url.searchParams.get("fresh") === "1" ? lock.run(read) : read());
         }
 
         // GET /diagnostics/summary
         if (method === "GET" && path === "/diagnostics/summary") {
-          const { driver } = live();
-          await awaitFresh(url, driver);
-          return Response.json(withWarning(store.getSummary(), driver));
+          const read = async () => {
+            await awaitFresh(url, live().driver);
+            const { driver } = live();
+            return Response.json(withWarning(store.getSummary(), driver));
+          };
+          return await (url.searchParams.get("fresh") === "1" ? lock.run(read) : read());
         }
 
-        // POST /verify - transactional dry run (pull-mode daemons)
+        // POST /verify - transactional dry run (apply all → analyze snapshot → restore prior state)
         if (method === "POST" && path === "/verify") {
           const { client, driver } = live();
-          if (!(driver instanceof PullDiagnosticsCoordinator)) {
-            return Response.json({ error: "/verify requires a pull-diagnostics daemon (C#)" }, { status: 400 });
-          }
-          const body = await req.json() as { changes?: Array<{ path?: string; content?: string }> };
+          const body = await req.json() as {
+            changes?: Array<{ path?: string; content?: string }>;
+            timeout_ms?: number;
+            settle_ms?: number;
+          };
           const changes = body.changes ?? [];
           if (changes.length === 0 || changes.some((c) => typeof c.path !== "string" || typeof c.content !== "string")) {
             return Response.json({ error: "Body must be { changes: [{ path, content }] }" }, { status: 400 });
           }
+          const analyzer = driver instanceof PullDiagnosticsCoordinator
+            ? pullAnalyzer(driver)
+            : pushAnalyzer(store, body.settle_ms ?? 2000);
           const result = await verifyChanges(
+            lock,
             client,
-            driver,
+            analyzer,
             store,
             changes.map((c) => ({
               path: c.path!.startsWith("file://") ? fileURLToPath(c.path!) : c.path!,
               content: c.content!,
             })),
+            body.timeout_ms ?? 30_000,
           );
           return Response.json(result);
         }
@@ -148,8 +170,10 @@ export function createHttpServer(options: HttpServerOptions) {
             return Response.json({ error: `File not found: ${normalizedPath}` }, { status: 404 });
           }
 
-          await client.didSave(normalizedPath);
-          await driver.afterChange([normalizedPath], { workspace: body.workspace !== false });
+          await lock.run(async () => {
+            await client.didSave(normalizedPath);
+            await driver.afterChange([normalizedPath], { workspace: body.workspace !== false });
+          });
           return Response.json({ ok: true, action: "didSave", path: normalizedPath });
         }
 
@@ -166,8 +190,10 @@ export function createHttpServer(options: HttpServerOptions) {
           }
 
           const normalizedPath = filePath.startsWith("file://") ? fileURLToPath(filePath) : filePath;
-          await client.didChange(normalizedPath, body.content);
-          await driver.afterChange([normalizedPath], { workspace: body.workspace !== false });
+          await lock.run(async () => {
+            await client.didChange(normalizedPath, body.content);
+            await driver.afterChange([normalizedPath], { workspace: body.workspace !== false });
+          });
           return Response.json({ ok: true, action: "didChange", path: normalizedPath });
         }
 
@@ -202,13 +228,13 @@ export function createHttpServer(options: HttpServerOptions) {
           if (!query && !(file && !isNaN(line))) {
             return Response.json({ error: "Provide query, or file and line" }, { status: 400 });
           }
-          const result = await readSymbol(live().client, {
+          const result = await lock.run(() => readSymbol(live().client, {
             query,
             file,
             line: isNaN(line) ? undefined : line,
             column: isNaN(column) ? undefined : column,
             maxLines: isNaN(maxLines) ? 200 : maxLines,
-          });
+          }));
           return Response.json(result);
         }
 
@@ -228,7 +254,7 @@ export function createHttpServer(options: HttpServerOptions) {
             return Response.json({ error: "line and column must be numeric" }, { status: 400 });
           }
 
-          const refs = await live().client.references(file, parsedLine, parsedColumn);
+          const refs = await lock.run(() => live().client.references(file, parsedLine, parsedColumn));
 
           const normalizedFile = file.startsWith("file://") ? fileURLToPath(file) : file;
           const allLocations = refs.map((r: any) => ({

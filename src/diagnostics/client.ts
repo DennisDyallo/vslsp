@@ -157,14 +157,22 @@ export async function notify(options: NotifyOptions): Promise<NotifyResult> {
   }
 }
 
-/** Transactional dry run on a pull-mode daemon. */
-export async function verifyRemote(port: number, changes: Array<{ file: string; content: string }>): Promise<any> {
+/** Transactional dry run on the daemon (push or pull mode). */
+export async function verifyRemote(
+  port: number,
+  changes: Array<{ file: string; content: string }>,
+  opts: { timeoutMs?: number; settleMs?: number } = {},
+): Promise<any> {
   const baseUrl = `http://127.0.0.1:${port}`;
   try {
     const response = await fetch(`${baseUrl}/verify`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ changes: changes.map((c) => ({ path: resolve(c.file), content: c.content })) }),
+      body: JSON.stringify({
+        changes: changes.map((c) => ({ path: resolve(c.file), content: c.content })),
+        timeout_ms: opts.timeoutMs,
+        settle_ms: opts.settleMs,
+      }),
     });
     const data = await response.json() as any;
     if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);

@@ -2,7 +2,8 @@ import { describe, test, expect } from "bun:test";
 import type { Diagnostic } from "vscode-languageserver-protocol";
 import { DiagnosticsStore } from "../../src/diagnostics/store";
 import { PullDiagnosticsCoordinator } from "../../src/diagnostics/pull";
-import { verifyChanges } from "../../src/diagnostics/verify";
+import { verifyChanges as verifyWith, pullAnalyzer } from "../../src/diagnostics/verify";
+import { Mutex } from "../../src/core/mutex";
 import type { DiagnosticRegistration, WorkspaceDiagnosticItem } from "../../src/core/lsp-client";
 
 const A = "/repo/A.cs";
@@ -41,6 +42,10 @@ class FakeServer {
   pullWorkspaceDiagnostics = async () => this.workspaceItems;
   openUris = () => Array.from(this.docs.keys());
 }
+
+const lock = new Mutex();
+const verifyChanges = (client: any, coordinator: PullDiagnosticsCoordinator, store: DiagnosticsStore, changes: any[]) =>
+  verifyWith(lock, client, pullAnalyzer(coordinator), store, changes);
 
 function setup() {
   const server = new FakeServer();
@@ -103,6 +108,15 @@ describe("verifyChanges", () => {
 
     expect(result.reverted).toBe(false);
     expect(result.revert_errors![0]).toContain("close failed");
+  });
+
+  test("analysis and rollback failures are both reported", async () => {
+    const { server, store, coordinator } = setup();
+    server.analyze = () => { throw new Error("server crashed"); };
+    server.closeFails = true;
+
+    await expect(verifyChanges(server, coordinator, store, [{ path: A, content: "x" }]))
+      .rejects.toThrow(/server crashed.*rollback also failed.*close failed/);
   });
 
   test("an analysis failure still reverts, then rejects", async () => {

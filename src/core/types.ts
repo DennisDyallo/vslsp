@@ -43,6 +43,7 @@ export interface LSPClientOptions {
   initializationOptions?: object; // LSP initializationOptions (e.g. tsserver config)
   diagnosticsMode?: "push" | "pull"; // pull = LSP 3.17 textDocument/diagnostic (Roslyn); default push
   configuration?: (section: string) => unknown; // answers workspace/configuration requests
+  serverEnv?: Record<string, string | undefined>; // environment for the server process (default: process.env)
 }
 
 export function severityToString(severity: DiagnosticSeverity | undefined): DiagnosticEntry["severity"] {

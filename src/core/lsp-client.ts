@@ -95,7 +95,7 @@ export class LSPClient {
     // the full environment to grandchild processes via child_process.spawn without it.
     this.process = spawn(this.options.serverBinary, args, {
       stdio: ["pipe", "pipe", "pipe"],
-      env: process.env,
+      env: this.options.serverEnv ?? process.env,
     });
 
     if (!this.process.stdin || !this.process.stdout) {
@@ -350,15 +350,50 @@ export class LSPClient {
   }
 
   /** Pull diagnostics for one document (LSP 3.17). Opens the document from disk if needed. */
-  async pullDocumentDiagnostics(uri: string, identifier?: string): Promise<Diagnostic[]> {
+  async pullDocumentDiagnostics(uri: string, identifier?: string, timeoutMs: number = 60_000): Promise<Diagnostic[]> {
     if (!this.connection) throw new Error("Connection not established");
     const fileUri = toFileUri(uri);
     await this.didOpen(fileUri);
-    const report: any = await this.connection.sendRequest("textDocument/diagnostic", {
+    const report: any = await this.requestWithDeadline("textDocument/diagnostic", {
       textDocument: { uri: fileUri },
       ...(identifier ? { identifier } : {}),
-    });
+    }, timeoutMs);
     return report?.kind === "full" ? (report.items ?? []) : [];
+  }
+
+  /** sendRequest with cancellation + a hard local deadline (servers may ignore cancellation). */
+  private async requestWithDeadline(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+    if (!this.connection) throw new Error("Connection not established");
+    const cts = new CancellationTokenSource();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        cts.cancel();
+        reject(new Error(`${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
+    try {
+      return await Promise.race([this.connection.sendRequest(method, params, cts.token), deadline]);
+    } finally {
+      clearTimeout(timer);
+      cts.dispose();
+    }
+  }
+
+  /**
+   * Run `fn` with the document open. Pull mode: if it wasn't open before, close it afterwards so
+   * navigation doesn't change which diagnostics pass owns the file. Push mode keeps it open —
+   * push servers clear a file's published diagnostics when it closes.
+   */
+  private async withDocument<T>(uri: string, fn: (fileUri: string) => Promise<T>): Promise<T> {
+    const fileUri = toFileUri(uri);
+    const transient = !this.documents.has(fileUri) && this.options.diagnosticsMode === "pull";
+    await this.didOpen(fileUri);
+    try {
+      return await fn(fileUri);
+    } finally {
+      if (transient) await this.didClose(fileUri).catch(() => {});
+    }
   }
 
   /** Pull diagnostics for the whole workspace (LSP 3.17). */
@@ -368,45 +403,31 @@ export class LSPClient {
     timeoutMs: number,
   ): Promise<WorkspaceDiagnosticItem[]> {
     if (!this.connection) throw new Error("Connection not established");
-    const cts = new CancellationTokenSource();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    // Hard local deadline: a server that ignores cancellation must not hang the caller.
-    const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        cts.cancel();
-        reject(new Error(`workspace/diagnostic timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-    });
-    try {
-      const report: any = await Promise.race([
-        this.connection.sendRequest(
-          "workspace/diagnostic",
-          { ...(identifier ? { identifier } : {}), previousResultIds },
-          cts.token,
-        ),
-        deadline,
-      ]);
-      return (report?.items ?? []).map((item: any) => ({
-        uri: item.uri,
-        kind: item.kind === "unchanged" ? "unchanged" : "full",
-        resultId: item.resultId,
-        items: item.items ?? [],
-      }));
-    } finally {
-      clearTimeout(timer);
-      cts.dispose();
-    }
+    const report: any = await this.requestWithDeadline(
+      "workspace/diagnostic",
+      { ...(identifier ? { identifier } : {}), previousResultIds },
+      timeoutMs,
+    );
+    return (report?.items ?? []).map((item: any) => ({
+      uri: item.uri,
+      kind: item.kind === "unchanged" ? "unchanged" : "full",
+      resultId: item.resultId,
+      items: item.items ?? [],
+    }));
   }
 
-  /** Hierarchical document symbols (full declaration ranges). Opens the document if needed. */
-  async documentSymbols(uri: string): Promise<any[]> {
-    if (!this.connection) throw new Error("Connection not established");
-    const fileUri = toFileUri(uri);
-    await this.didOpen(fileUri);
-    const result = await this.connection.sendRequest("textDocument/documentSymbol", {
-      textDocument: { uri: fileUri },
+  /**
+   * Hierarchical document symbols (full declaration ranges) plus the exact text they refer to.
+   * Opens the document only for the duration of the request.
+   */
+  async documentSymbols(uri: string): Promise<{ symbols: any[]; text: string }> {
+    return this.withDocument(uri, async (fileUri) => {
+      const text = this.documents.get(fileUri)!.text;
+      const result = await this.requestWithDeadline("textDocument/documentSymbol", {
+        textDocument: { uri: fileUri },
+      }, 30_000);
+      return { symbols: (result as any[]) ?? [], text };
     });
-    return (result as any[]) ?? [];
   }
 
   async workspaceSymbol(query: string): Promise<any[]> {
@@ -416,18 +437,15 @@ export class LSPClient {
   }
 
   async references(uri: string, line: number, column: number): Promise<any[]> {
-    if (!this.connection) throw new Error("Connection not established");
-    const fileUri = toFileUri(uri);
-
-    // LSP server requires the document to be open for references
-    await this.didOpen(fileUri);
-
-    const result = await this.connection.sendRequest("textDocument/references", {
-      textDocument: { uri: fileUri },
-      position: { line: line - 1, character: column - 1 }, // LSP is 0-indexed
-      context: { includeDeclaration: true },
+    // Servers require the document to be open for references
+    return this.withDocument(uri, async (fileUri) => {
+      const result = await this.requestWithDeadline("textDocument/references", {
+        textDocument: { uri: fileUri },
+        position: { line: line - 1, character: column - 1 }, // LSP is 0-indexed
+        context: { includeDeclaration: true },
+      }, 60_000);
+      return (result as any[]) ?? [];
     });
-    return (result as any[]) ?? [];
   }
 
   async stop(): Promise<void> {

@@ -37,8 +37,12 @@ const mockStore = {
 // Mock client — implements LSP client methods used by http.ts
 let lastDidSave: string | null = null;
 let lastDidChange: { path: string; content: string } | null = null;
+let lastDidClose: string | null = null;
 const mockClient = {
   isReady: true,
+  isOpen: (_p: string) => false,
+  getOpenText: (_p: string) => undefined,
+  didClose: async (p: string) => { lastDidClose = p; },
   didSave: async (path: string) => {
     lastDidSave = path;
   },
@@ -352,11 +356,25 @@ describe("HTTP server — real behavior", () => {
       }
     });
 
-    test("/verify is rejected for push-mode drivers", async () => {
+    test("/verify runs a dry run for push-mode drivers and restores prior state", async () => {
+      lastDidChange = null;
       const res = await fetch(`${BASE_URL}/verify`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ changes: [{ path: "/x.ts", content: "" }] }),
+        body: JSON.stringify({ changes: [{ path: "/x.ts", content: "proposal" }], timeout_ms: 50, settle_ms: 10 }),
+      });
+      expect(res.status).toBe(200);
+      const body = await jsonBody(res);
+      expect(body.verified_files).toEqual(["/x.ts"]);
+      expect(body.reverted).toBe(true);
+      expect(lastDidClose).toBe("/x.ts"); // was not open before → closed again
+    });
+
+    test("/verify rejects a malformed body", async () => {
+      const res = await fetch(`${BASE_URL}/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ changes: [] }),
       });
       expect(res.status).toBe(400);
     });

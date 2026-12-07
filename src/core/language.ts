@@ -1,4 +1,5 @@
 import { execSync } from "child_process";
+import { existsSync } from "fs";
 import { tmpdir } from "os";
 import { basename, dirname, join } from "path";
 import { resolveCSharpLanguageServer, DEFAULT_PORT, DEFAULT_TS_PORT, DEFAULT_RUST_PORT } from "./defaults";
@@ -27,6 +28,20 @@ export interface LanguageConfig {
   openNotification?: (manifestPath: string) => { method: string; params: unknown };
   /** Answers workspace/configuration requests by section name. */
   configuration?: (section: string) => unknown;
+  /** Environment for the server process. */
+  serverEnv?: () => Record<string, string | undefined>;
+}
+
+/**
+ * Roslyn loads projects through the .NET SDK found via `dotnet` on PATH. MCP hosts often start
+ * with a minimal PATH; without dotnet the server loads zero projects yet reports success.
+ */
+export function csharpServerEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string | undefined> {
+  const pathDirs = (env.PATH ?? "").split(":").filter(Boolean);
+  const hasDotnet = pathDirs.some((dir) => existsSync(join(dir, "dotnet")));
+  const extra: string[] = [];
+  if (!hasDotnet && env.DOTNET_ROOT && existsSync(join(env.DOTNET_ROOT, "dotnet"))) extra.push(env.DOTNET_ROOT);
+  return extra.length > 0 ? { ...env, PATH: [...extra, ...pathDirs].join(":") } : { ...env };
 }
 
 /** Solution files Roslyn can open. */
@@ -62,6 +77,7 @@ const CSHARP_CONFIG: LanguageConfig = {
     workspaceIdentifiers: ["WorkspaceDocumentsAndProject"],
   },
   readyNotification: "workspace/projectInitializationComplete",
+  serverEnv: () => csharpServerEnv(),
   openNotification: (manifestPath) => ({
     method: "solution/open",
     params: { solution: `file://${manifestPath}` },

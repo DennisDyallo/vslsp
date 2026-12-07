@@ -1,4 +1,3 @@
-import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
 import {
   findDeclaration,
@@ -13,8 +12,8 @@ import { symbolKindToString } from "../core/types";
 /** The slice of LSPClient read_symbol needs. */
 export interface SymbolClient {
   workspaceSymbol(query: string): Promise<any[]>;
-  documentSymbols(uri: string): Promise<any[]>;
-  getOpenText(uri: string): string | undefined;
+  /** Symbols plus the exact text (in-memory or disk) they were computed from. */
+  documentSymbols(uri: string): Promise<{ symbols: any[]; text: string }>;
 }
 
 export interface SymbolCandidate {
@@ -72,9 +71,11 @@ export async function readSymbol(
   let file = params.file;
   let line = params.line;
   let column = params.column;
+  let expectedContainer: string | undefined;
 
   if (!file && params.query) {
-    const { name } = splitQualifiedName(params.query);
+    const { name, container } = splitQualifiedName(params.query);
+    expectedContainer = container?.split(/::|\./).pop();
     const ranked = await searchSymbols(client, params.query);
     const exact = ranked.filter((s) => s.name === name);
     const matches = exact.length > 0 ? exact : ranked.filter((s) => s.name.toLowerCase() === name.toLowerCase());
@@ -102,18 +103,29 @@ export async function readSymbol(
   }
 
   const path = toPath(file);
-  const text = client.getOpenText(path) ?? readFileSync(path, "utf-8");
+  // Ranges and text come from the same document snapshot
+  const { symbols: raw, text } = await client.documentSymbols(path);
+  const symbols = raw as DocSymbol[];
   const lines = text.split(/\r\n|\r|\n/);
   const lineText = lines[line - 1] ?? "";
   const character = column ? column - 1 : Math.max(0, lineText.search(/\S/));
 
-  const symbols = (await client.documentSymbols(path)) as DocSymbol[];
   if (symbols.length > 0 && !("range" in symbols[0]!)) {
     throw new Error("Language server returned flat symbols; hierarchical document symbols are required.");
   }
   const hit = findDeclaration(symbols, { line: line - 1, character });
   if (!hit) {
     throw new Error(`No declaration found at ${path}:${line}.`);
+  }
+
+  // A qualified name must resolve inside that container, not just any same-named declaration
+  if (expectedContainer && hit.container[hit.container.length - 1] !== expectedContainer) {
+    return {
+      found: false,
+      ambiguous: false,
+      message: `"${params.query}" resolved to ${[...hit.container, hit.symbol.name].join(".")}, not a member of ${expectedContainer}.`,
+      candidates: [],
+    };
   }
 
   const rendered = renderSymbolSource(text, hit.symbol, { maxLines: params.maxLines });

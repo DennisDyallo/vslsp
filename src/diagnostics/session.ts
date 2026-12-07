@@ -46,6 +46,7 @@ export async function startLanguageSession(
     timeout: 0,
     quietPeriod: 0,
     diagnosticsMode: config.diagnosticsMode,
+    ...(config.serverEnv ? { serverEnv: config.serverEnv() } : {}),
     ...(config.configuration ? { configuration: config.configuration } : {}),
     ...(config.initializationOptions
       ? { initializationOptions: config.initializationOptions(manifestPath) }
@@ -57,9 +58,21 @@ export async function startLanguageSession(
   }
 
   client.onDiagnostics((params) => store.handleDiagnostics(params));
+  const crashed = new Promise<never>((_, reject) => client.onExit((reason) => reject(new Error(reason))));
+  crashed.catch(() => {});
   await client.start();
-  await bootstrapPushWorkspace(client, config, manifestPath);
-  await waitForPushQuiet(config, store);
+  try {
+    await Promise.race([
+      (async () => {
+        await bootstrapPushWorkspace(client, config, manifestPath);
+        await waitForPushQuiet(config, store);
+      })(),
+      crashed,
+    ]);
+  } catch (e) {
+    await client.stop();
+    throw e;
+  }
   return { client, driver: pushDriver };
 }
 
@@ -81,6 +94,15 @@ async function startPullSession(
     const notification = config.readyNotification;
     loaded = new Promise<void>((resolve) => client.onServerNotification(notification, () => resolve()));
   }
+  // Keep the server's own error reports: they explain an empty or failed workspace load.
+  const serverErrors: string[] = [];
+  client.onServerNotification("window/logMessage", (p: any) => {
+    if (p?.type === 1) serverErrors.push(String(p.message).split("\n")[0]!.slice(0, 300));
+  });
+  client.onServerNotification("window/_roslyn_showToast", (p: any) => {
+    if (p?.message) serverErrors.push(String(p.message).slice(0, 300));
+  });
+
   // A crash while loading must fail startup, not wait for a notification that never comes.
   const crashed = new Promise<never>((_, reject) => client.onExit((reason) => reject(new Error(reason))));
   crashed.catch(() => {});
@@ -112,6 +134,15 @@ async function startPullSession(
     console.error(`[vslsp] Workspace loaded in ${Date.now() - started}ms; collecting diagnostics...`);
 
     await Promise.race([coordinator.refreshWorkspace(), crashed]);
+    if (coordinator.workspaceDocumentCount() === 0) {
+      // "Loaded" with nothing in it: reporting clean here would be a lie.
+      const details = serverErrors.length > 0 ? ` Server reported: ${serverErrors.slice(-5).join(" | ")}` : "";
+      throw new Error(
+        `The ${config.language} language server loaded no source files from ${manifestPath}. ` +
+        `Check that the .NET SDK it needs is installed and on PATH (or DOTNET_ROOT is set) and that ` +
+        `\`dotnet build\` works for this solution.${details}`
+      );
+    }
   } catch (e) {
     await client.stop();
     throw e;
