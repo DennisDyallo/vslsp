@@ -8,6 +8,8 @@ interface CodeMember {
   type: string;
   signature: string;
   lineNumber: number;
+  /** Last line of the declaration (inclusive) — lets agents read exactly lineNumber..endLineNumber. */
+  endLineNumber: number;
   isStatic: boolean;
   visibility: string;
   docString: string;
@@ -80,7 +82,8 @@ function collectFiles(dir: string): string[] {
   function walk(d: string) {
     for (const entry of readdirSync(d, { withFileTypes: true })) {
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) walk(join(d, entry.name));
+        // Hidden dirs (.git, .claude worktrees, …) never hold project sources
+        if (!SKIP_DIRS.has(entry.name) && !entry.name.startsWith(".")) walk(join(d, entry.name));
       } else if (entry.isFile()) {
         const ext = extname(entry.name);
         if ((ext === ".ts" || ext === ".tsx") && !entry.name.endsWith(".d.ts")) {
@@ -97,6 +100,10 @@ function collectFiles(dir: string): string[] {
 
 function getLineNumber(node: ts.Node, sf: ts.SourceFile): number {
   return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+}
+
+function getEndLineNumber(node: ts.Node, sf: ts.SourceFile): number {
+  return sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
 }
 
 function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
@@ -337,6 +344,7 @@ function visitClassMembers(node: ts.ClassDeclaration, sf: ts.SourceFile): CodeMe
         type: "Method",
         signature: methodSignature(m, sf),
         lineNumber: getLineNumber(m, sf),
+        endLineNumber: getEndLineNumber(m, sf),
         isStatic: isNodeStatic(m),
         visibility: extractVisibility(m),
         docString: extractDocString(m, sf.text),
@@ -349,6 +357,7 @@ function visitClassMembers(node: ts.ClassDeclaration, sf: ts.SourceFile): CodeMe
         type: "Constructor",
         signature: constructorSignature(m, sf),
         lineNumber: getLineNumber(m, sf),
+        endLineNumber: getEndLineNumber(m, sf),
         isStatic: false,
         visibility: extractVisibility(m),
         docString: extractDocString(m, sf.text),
@@ -361,6 +370,7 @@ function visitClassMembers(node: ts.ClassDeclaration, sf: ts.SourceFile): CodeMe
         type: "Property",
         signature: propertySignature(m, sf),
         lineNumber: getLineNumber(m, sf),
+        endLineNumber: getEndLineNumber(m, sf),
         isStatic: isNodeStatic(m),
         visibility: extractVisibility(m),
         docString: extractDocString(m, sf.text),
@@ -373,6 +383,7 @@ function visitClassMembers(node: ts.ClassDeclaration, sf: ts.SourceFile): CodeMe
         type: "Property",
         signature: accessorSignature(m, sf),
         lineNumber: getLineNumber(m, sf),
+        endLineNumber: getEndLineNumber(m, sf),
         isStatic: isNodeStatic(m),
         visibility: extractVisibility(m),
         docString: extractDocString(m, sf.text),
@@ -393,6 +404,7 @@ function visitInterfaceMembers(node: ts.InterfaceDeclaration, sf: ts.SourceFile)
         type: "Method",
         signature: methodSignature(m, sf),
         lineNumber: getLineNumber(m, sf),
+        endLineNumber: getEndLineNumber(m, sf),
         isStatic: false,
         visibility: "public",
         docString: extractDocString(m, sf.text),
@@ -405,6 +417,7 @@ function visitInterfaceMembers(node: ts.InterfaceDeclaration, sf: ts.SourceFile)
         type: "Property",
         signature: propertySignature(m, sf),
         lineNumber: getLineNumber(m, sf),
+        endLineNumber: getEndLineNumber(m, sf),
         isStatic: false,
         visibility: "public",
         docString: extractDocString(m, sf.text),
@@ -431,6 +444,7 @@ function visitNode(node: ts.Statement, sf: ts.SourceFile, members: CodeMember[])
       type: "Class",
       signature: classSignature(node, sf),
       lineNumber: getLineNumber(node, sf),
+      endLineNumber: getEndLineNumber(node, sf),
       isStatic: false,
       visibility: isExported(node) ? "public" : "private",
       docString: extractDocString(node, sf.text),
@@ -443,6 +457,7 @@ function visitNode(node: ts.Statement, sf: ts.SourceFile, members: CodeMember[])
       type: "Interface",
       signature: interfaceSignature(node, sf),
       lineNumber: getLineNumber(node, sf),
+      endLineNumber: getEndLineNumber(node, sf),
       isStatic: false,
       visibility: isExported(node) ? "public" : "private",
       docString: extractDocString(node, sf.text),
@@ -455,6 +470,7 @@ function visitNode(node: ts.Statement, sf: ts.SourceFile, members: CodeMember[])
       type: "Variant",
       signature: m.name.getText(sf) + (m.initializer ? " = " + m.initializer.getText(sf) : ""),
       lineNumber: getLineNumber(m, sf),
+      endLineNumber: getEndLineNumber(m, sf),
       isStatic: false,
       visibility: "public",
       docString: extractDocString(m, sf.text),
@@ -466,6 +482,7 @@ function visitNode(node: ts.Statement, sf: ts.SourceFile, members: CodeMember[])
       type: "Enum",
       signature: enumSignature(node, sf),
       lineNumber: getLineNumber(node, sf),
+      endLineNumber: getEndLineNumber(node, sf),
       isStatic: false,
       visibility: isExported(node) ? "public" : "private",
       docString: extractDocString(node, sf.text),
@@ -478,6 +495,7 @@ function visitNode(node: ts.Statement, sf: ts.SourceFile, members: CodeMember[])
       type: "Fn",
       signature: fnSignature(node, sf),
       lineNumber: getLineNumber(node, sf),
+      endLineNumber: getEndLineNumber(node, sf),
       isStatic: true,
       visibility: isExported(node) ? "public" : "private",
       docString: extractDocString(node, sf.text),
@@ -490,6 +508,7 @@ function visitNode(node: ts.Statement, sf: ts.SourceFile, members: CodeMember[])
       type: "Type",
       signature: typeAliasSignature(node, sf),
       lineNumber: getLineNumber(node, sf),
+      endLineNumber: getEndLineNumber(node, sf),
       isStatic: false,
       visibility: isExported(node) ? "public" : "private",
       docString: extractDocString(node, sf.text),
@@ -507,6 +526,7 @@ function visitNode(node: ts.Statement, sf: ts.SourceFile, members: CodeMember[])
       type: "Namespace",
       signature: namespaceSignature(node, sf),
       lineNumber: getLineNumber(node, sf),
+      endLineNumber: getEndLineNumber(node, sf),
       isStatic: false,
       visibility: isExported(node) ? "public" : "private",
       docString: extractDocString(node, sf.text),
@@ -533,6 +553,7 @@ function visitVariableStatement(
         type: "Fn",
         signature: varFnSignature(decl, node, sf),
         lineNumber: getLineNumber(node, sf),
+        endLineNumber: getEndLineNumber(node, sf),
         isStatic: true,
         visibility: exported ? "public" : "private",
         docString: extractDocString(node, sf.text),
@@ -548,6 +569,7 @@ function visitVariableStatement(
         type: "Const",
         signature: varFnSignature(decl, node, sf),
         lineNumber: getLineNumber(node, sf),
+        endLineNumber: getEndLineNumber(node, sf),
         isStatic: false,
         visibility: exported ? "public" : "private",
         docString: extractDocString(node, sf.text),
@@ -579,7 +601,8 @@ function toText(output: OutputRoot): string {
 
 function memberToText(m: CodeMember, indent: string, lines: string[]): void {
   const doc = m.docString ? ` // ${m.docString}` : "";
-  lines.push(`${indent}[${m.type}] ${m.signature} :${m.lineNumber}${doc}`);
+  const range = m.endLineNumber > m.lineNumber ? `${m.lineNumber}-${m.endLineNumber}` : `${m.lineNumber}`;
+  lines.push(`${indent}[${m.type}] ${m.signature} :${range}${doc}`);
   for (const child of m.children) {
     memberToText(child, indent + "  ", lines);
   }
@@ -615,6 +638,7 @@ function memberToYaml(m: CodeMember, indent: string, lines: string[]): void {
   lines.push(`${indent}- type: ${m.type}`);
   lines.push(`${indent}  signature: "${yamlEscape(m.signature)}"`);
   lines.push(`${indent}  lineNumber: ${m.lineNumber}`);
+  lines.push(`${indent}  endLineNumber: ${m.endLineNumber}`);
   lines.push(`${indent}  isStatic: ${m.isStatic}`);
   lines.push(`${indent}  visibility: ${m.visibility}`);
   if (m.docString) lines.push(`${indent}  docString: "${yamlEscape(m.docString)}"`);

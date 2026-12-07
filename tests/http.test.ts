@@ -55,6 +55,10 @@ const mockDriver = {
     lastAfterChange = { paths, workspace: opts.workspace };
   },
   pending: () => 0,
+  idleCalls: [] as Array<number | undefined>,
+  idle: async (timeoutMs?: number) => { mockDriver.idleCalls.push(timeoutMs); },
+  lastErrorValue: null as string | null,
+  lastError: () => mockDriver.lastErrorValue,
 };
 
 const state = {
@@ -308,6 +312,53 @@ describe("HTTP server — real behavior", () => {
       expect(body.diagnosticsMode).toBe("pull");
       expect(body.pending).toBe(0);
       expect(typeof body.elapsedMs).toBe("number");
+    });
+  });
+
+  describe("fresh reads and analysis failures", () => {
+    test("?fresh=1 waits for in-flight analysis in the same request", async () => {
+      mockDriver.idleCalls = [];
+      const res = await fetch(`${BASE_URL}/diagnostics/summary?fresh=1&timeout_ms=5000`);
+      expect(res.status).toBe(200);
+      expect(mockDriver.idleCalls).toEqual([5000]);
+    });
+
+    test("without fresh, reads do not wait", async () => {
+      mockDriver.idleCalls = [];
+      await fetch(`${BASE_URL}/diagnostics`);
+      expect(mockDriver.idleCalls).toEqual([]);
+    });
+
+    test("analysis still running past the timeout returns 504", async () => {
+      const original = mockDriver.idle;
+      mockDriver.idle = async () => { throw new Error("Analysis still running after 10ms"); };
+      try {
+        const res = await fetch(`${BASE_URL}/diagnostics?fresh=1&timeout_ms=10`);
+        expect(res.status).toBe(504);
+      } finally {
+        mockDriver.idle = original;
+      }
+    });
+
+    test("a failed background pass surfaces as a warning on reads and in /status", async () => {
+      mockDriver.lastErrorValue = "workspace/diagnostic timed out";
+      try {
+        const diag = await jsonBody(await fetch(`${BASE_URL}/diagnostics`));
+        expect(diag.warning).toContain("timed out");
+        const status = await jsonBody(await fetch(`${BASE_URL}/status`));
+        expect(status.lastAnalysisError).toContain("timed out");
+      } finally {
+        mockDriver.lastErrorValue = null;
+      }
+    });
+
+    test("/verify is rejected for push-mode drivers", async () => {
+      const res = await fetch(`${BASE_URL}/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ changes: [{ path: "/x.ts", content: "" }] }),
+      });
+      expect(res.status).toBe(400);
     });
   });
 

@@ -44,15 +44,21 @@ class Program
                 path = args[i];
         }
 
-        var projects = Directory.GetFiles(path, "*.csproj", SearchOption.AllDirectories)
-                                .Where(f => !f.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar)
-                                         && !f.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar))
-                                .ToList();
+        string rootPath = Path.GetFullPath(path);
+        bool singleFile = File.Exists(rootPath);
+        var projects = singleFile
+            ? new List<string>()
+            : Directory.GetFiles(rootPath, "*.csproj", SearchOption.AllDirectories)
+                       .Where(f => !IsExcludedPath(rootPath, f))
+                       .ToList();
+        // Directories of every project: files belong to their nearest project only
+        var projectDirs = projects.Select(p => Path.GetDirectoryName(p)!).ToHashSet();
 
         if (projects.Count == 0)
         {
-            Console.Error.WriteLine("No .csproj files found. Scanning entire directory as single project...");
-            projects.Add(path);
+            if (!singleFile)
+                Console.Error.WriteLine("No .csproj files found. Scanning entire directory as single project...");
+            projects.Add(rootPath);
         }
 
         if (!stdoutMode)
@@ -67,11 +73,12 @@ class Program
         foreach (var project in projects)
         {
             string projectDir = File.Exists(project) ? Path.GetDirectoryName(project)! : project;
-            string projectName = File.Exists(project) ? Path.GetFileNameWithoutExtension(project) : "codebase";
+            string projectName = File.Exists(project) && !singleFile ? Path.GetFileNameWithoutExtension(project) : "codebase";
 
-            var files = Directory.GetFiles(projectDir, "*.cs", SearchOption.AllDirectories)
-                                 .Where(f => !f.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar)
-                                          && !f.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar));
+            IEnumerable<string> files = singleFile
+                ? new[] { rootPath }
+                : Directory.GetFiles(projectDir, "*.cs", SearchOption.AllDirectories)
+                           .Where(f => !IsExcludedPath(projectDir, f) && !BelongsToNestedProject(projectDir, f, projectDirs));
 
             var codebaseMap = new List<FileNode>();
 
@@ -144,6 +151,27 @@ class Program
         }
     }
 
+    /// Build output (bin/, obj/) and hidden directories (.git, .claude worktrees, .vs…) are never source.
+    static bool IsExcludedPath(string root, string file)
+    {
+        var relative = Path.GetRelativePath(root, file);
+        var segments = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return segments.Take(segments.Length - 1)
+                       .Any(s => s is "bin" or "obj" || (s.StartsWith('.') && s is not "." and not ".."));
+    }
+
+    /// True if `file` sits under a different project nested inside `projectDir`.
+    static bool BelongsToNestedProject(string projectDir, string file, HashSet<string> projectDirs)
+    {
+        var dir = Path.GetDirectoryName(file);
+        while (dir != null && dir.Length > projectDir.Length)
+        {
+            if (projectDirs.Contains(dir)) return true;
+            dir = Path.GetDirectoryName(dir);
+        }
+        return false;
+    }
+
     static void CountMembers(List<FileNode> files, ref int namespaces, ref int types, ref int methods)
     {
         foreach (var file in files)
@@ -204,7 +232,9 @@ class Program
         foreach (var m in members)
         {
             string typeLabel = m.IsStatic ? $"{m.Type}:static" : m.Type;
-            string lineNum = m.LineNumber > 0 ? $" :{m.LineNumber}" : "";
+            string lineNum = m.LineNumber <= 0 ? ""
+                : m.EndLineNumber > m.LineNumber ? $" :{m.LineNumber}-{m.EndLineNumber}"
+                : $" :{m.LineNumber}";
             string baseTypes = m.BaseTypes.Count > 0 ? $" : {string.Join(", ", m.BaseTypes)}" : "";
             string attrs = m.Attributes.Count > 0 ? $" [{string.Join(", ", m.Attributes)}]" : "";
             string doc = !string.IsNullOrEmpty(m.DocString) ? $" // {m.DocString}" : "";
@@ -253,6 +283,7 @@ class Program
             sb.AppendLine($"{indent}- type: {m.Type}");
             sb.AppendLine($"{indent}  signature: \"{EscapeYaml(m.Signature)}\"");
             sb.AppendLine($"{indent}  lineNumber: {m.LineNumber}");
+            sb.AppendLine($"{indent}  endLineNumber: {m.EndLineNumber}");
             sb.AppendLine($"{indent}  isStatic: {m.IsStatic.ToString().ToLower()}");
             sb.AppendLine($"{indent}  visibility: \"{m.Visibility}\"");
             sb.AppendLine($"{indent}  docString: \"{EscapeYaml(m.DocString)}\"");
@@ -313,6 +344,10 @@ public class CodeMember
 
     [JsonPropertyName("lineNumber")]
     public int LineNumber { get; set; }
+
+    /// Last line of the declaration (inclusive) — lets agents read exactly lineNumber..endLineNumber.
+    [JsonPropertyName("endLineNumber")]
+    public int EndLineNumber { get; set; }
 
     [JsonPropertyName("isStatic")]
     public bool IsStatic { get; set; }
@@ -496,6 +531,15 @@ public class StructureCollector : CSharpSyntaxWalker
         return baseList.Types.Select(t => t.Type.ToString()).ToList();
     }
 
+    /// Multi-line parameter lists → one line, so text output stays one member per line.
+    private static string NormalizeWhitespace(string signature)
+    {
+        var collapsed = Regex.Replace(signature, @"\s+", " ");
+        return collapsed.Replace("( ", "(").Replace(" )", ")");
+    }
+
+    private static int EndLine(SyntaxNode node) => node.GetLocation().GetLineSpan().EndLinePosition.Line + 1;
+
     // ── Stack push helper ─────────────────────────────────────────────────────
 
     private void PushMember(string type, string signature, SyntaxNode node, SyntaxTokenList modifiers,
@@ -505,8 +549,9 @@ public class StructureCollector : CSharpSyntaxWalker
         var member = new CodeMember
         {
             Type = type,
-            Signature = signature,
+            Signature = NormalizeWhitespace(signature),
             LineNumber = node.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
+            EndLineNumber = EndLine(node),
             IsStatic = IsStatic(modifiers),
             Visibility = visibilityOverride ?? ExtractVisibility(modifiers),
             DocString = ExtractFirstSentenceDoc(node),
@@ -600,6 +645,7 @@ public class StructureCollector : CSharpSyntaxWalker
             Type = "Enum",
             Signature = sig,
             LineNumber = node.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
+            EndLineNumber = EndLine(node),
             IsStatic = false,
             Visibility = ExtractVisibility(node.Modifiers),
             DocString = ExtractFirstSentenceDoc(node),
@@ -618,6 +664,7 @@ public class StructureCollector : CSharpSyntaxWalker
                 Type = "Variant",
                 Signature = variantSig,
                 LineNumber = enumMember.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
+                EndLineNumber = EndLine(enumMember),
                 IsStatic = false,
                 Visibility = "public",
                 DocString = ExtractFirstSentenceDoc(enumMember),
@@ -630,6 +677,17 @@ public class StructureCollector : CSharpSyntaxWalker
         else
             RootNode.Members.Add(member);
         // No recursion — enum body is fully captured above
+    }
+
+    /// C# 14 extension block: `extension(string value) { ... }` — members are extensions on the receiver,
+    /// so they are grouped under an Extension node instead of looking like members of the static class.
+    public override void VisitExtensionBlockDeclaration(ExtensionBlockDeclarationSyntax node)
+    {
+        string typeParams = TypeParamsToString(node.TypeParameterList);
+        PushMember("Extension", $"extension{typeParams}{node.ParameterList}",
+            node, node.Modifiers, node.AttributeLists, visibilityOverride: "");
+        base.VisitExtensionBlockDeclaration(node);
+        _stack.Pop();
     }
 
     // ── Members ───────────────────────────────────────────────────────────────
@@ -690,6 +748,7 @@ public class StructureCollector : CSharpSyntaxWalker
                 Type = "Field",
                 Signature = $"{modPrefix}{typeStr} {variable.Identifier.Text}",
                 LineNumber = variable.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
+                EndLineNumber = EndLine(node),
                 IsStatic = isStatic,
                 Visibility = vis,
                 DocString = doc,

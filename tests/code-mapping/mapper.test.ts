@@ -1,7 +1,7 @@
 import { describe, test, expect } from "bun:test";
 import { map } from "../../src/code-mapping/mapper";
 import { existsSync } from "fs";
-import { DEFAULT_TS_MAPPER, DEFAULT_RUST_MAPPER } from "../../src/core/defaults";
+import { DEFAULT_TS_MAPPER, DEFAULT_RUST_MAPPER, DEFAULT_CSHARP_MAPPER } from "../../src/core/defaults";
 
 describe("mapper — real code structure analysis", () => {
   test("maps a real TypeScript file and extracts interfaces, functions, types", async () => {
@@ -35,6 +35,7 @@ describe("mapper — real code structure analysis", () => {
       expect(typeof member.signature).toBe("string");
       expect(typeof member.lineNumber).toBe("number");
       expect(member.lineNumber).toBeGreaterThan(0);
+      expect(member.endLineNumber).toBeGreaterThanOrEqual(member.lineNumber);
       expect(typeof member.isStatic).toBe("boolean");
       expect(typeof member.visibility).toBe("string");
       expect(typeof member.docString).toBe("string");
@@ -50,6 +51,42 @@ describe("mapper — real code structure analysis", () => {
     for (const member of file.members) {
       verifyMember(member);
     }
+  }, 15_000);
+
+  test("C#: single file, line ranges, and C# 14 extension blocks as their own node", async () => {
+    if (!existsSync(DEFAULT_CSHARP_MAPPER)) {
+      console.warn("CSharpMapper binary not installed, skipping");
+      return;
+    }
+    const result = await map({
+      path: "tests/fixtures/csharp-sample/Sample/StringExtensions.cs",
+      format: "json",
+      language: "csharp",
+    });
+    expect(result.exitCode).toBe(0);
+    const file = JSON.parse(result.output).files[0];
+    const cls = file.members[0].children[0];
+    expect(cls.signature).toBe("public static class StringExtensions");
+    expect([cls.lineNumber, cls.endLineNumber]).toEqual([4, 12]);
+
+    const extension = cls.children[0];
+    expect(extension.type).toBe("Extension");
+    expect(extension.signature).toBe("extension(string value)");
+    expect(extension.children.map((c: any) => c.signature)).toEqual([
+      "public bool IsBlank",
+      "public string Shout()",
+    ]);
+  }, 15_000);
+
+  test("Rust: members carry endLineNumber", async () => {
+    if (!existsSync(DEFAULT_RUST_MAPPER)) {
+      console.warn("RustMapper binary not installed, skipping");
+      return;
+    }
+    const result = await map({ path: "tools/rust-mapper/src/main.rs", format: "json", language: "rust" });
+    const members = JSON.parse(result.output).files[0].members;
+    expect(members.every((m: any) => m.endLineNumber >= m.lineNumber)).toBe(true);
+    expect(members.some((m: any) => m.endLineNumber > m.lineNumber)).toBe(true);
   }, 15_000);
 
   test("throws descriptive error when mapper binary not found", async () => {

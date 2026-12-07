@@ -6,6 +6,9 @@ export interface QueryOptions {
   port: number;
   file?: string;
   summary: boolean;
+  /** Pull-mode daemons: wait for in-flight analysis before snapshotting (server-side). */
+  fresh?: boolean;
+  timeoutMs?: number;
 }
 
 export interface QueryResult {
@@ -36,6 +39,7 @@ export interface StatusResult {
   /** "pull" daemons report in-flight analysis via `pending`; "push" daemons only via updateCount. */
   diagnosticsMode?: "push" | "pull" | null;
   pending?: number;
+  lastAnalysisError?: string;
   updateCount: number;
   lastUpdate: string;
 }
@@ -60,14 +64,16 @@ export async function query(options: QueryOptions): Promise<QueryResult> {
   const baseUrl = `http://127.0.0.1:${options.port}`;
 
   try {
-    let endpoint = "/diagnostics";
-    if (options.summary) {
-      endpoint = "/diagnostics/summary";
-    } else if (options.file) {
-      endpoint = `/diagnostics?file=${encodeURIComponent(options.file)}`;
+    const params = new URLSearchParams();
+    if (!options.summary && options.file) params.set("file", options.file);
+    if (options.fresh) {
+      params.set("fresh", "1");
+      if (options.timeoutMs) params.set("timeout_ms", String(options.timeoutMs));
     }
+    const endpoint = options.summary ? "/diagnostics/summary" : "/diagnostics";
+    const qs = params.toString();
 
-    const response = await fetch(`${baseUrl}${endpoint}`);
+    const response = await fetch(`${baseUrl}${endpoint}${qs ? `?${qs}` : ""}`);
 
     if (!response.ok) {
       const error = await response.json() as { error: string };
@@ -151,6 +157,24 @@ export async function notify(options: NotifyOptions): Promise<NotifyResult> {
   }
 }
 
+/** Transactional dry run on a pull-mode daemon. */
+export async function verifyRemote(port: number, changes: Array<{ file: string; content: string }>): Promise<any> {
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const response = await fetch(`${baseUrl}/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ changes: changes.map((c) => ({ path: resolve(c.file), content: c.content })) }),
+    });
+    const data = await response.json() as any;
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    return data;
+  } catch (err) {
+    if (isConnectionError(err)) connectionError(port);
+    throw err;
+  }
+}
+
 // ── Symbol search & references ───────────────────────────────────────────
 
 export interface FindSymbolResult {
@@ -198,6 +222,34 @@ export async function findUsages(port: number, file: string, line: number, colum
       throw new Error(error.error || `HTTP ${response.status}`);
     }
     return await response.json() as FindUsagesResult;
+  } catch (err) {
+    if (isConnectionError(err)) connectionError(port);
+    throw err;
+  }
+}
+
+export interface ReadSymbolOptions {
+  query?: string;
+  file?: string;
+  line?: number;
+  column?: number;
+  maxLines?: number;
+}
+
+export async function readSymbolRemote(port: number, options: ReadSymbolOptions): Promise<any> {
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const params = new URLSearchParams();
+  if (options.query) params.set("query", options.query);
+  if (options.file) params.set("file", resolve(options.file));
+  if (options.line) params.set("line", String(options.line));
+  if (options.column) params.set("column", String(options.column));
+  if (options.maxLines) params.set("max_lines", String(options.maxLines));
+
+  try {
+    const response = await fetch(`${baseUrl}/symbol-source?${params}`);
+    const data = await response.json() as any;
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    return data;
   } catch (err) {
     if (isConnectionError(err)) connectionError(port);
     throw err;

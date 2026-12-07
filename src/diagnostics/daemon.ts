@@ -52,6 +52,13 @@ export async function serve(options: ServeOptions): Promise<void> {
   state.client = client;
   state.driver = driver;
   state.phase = "ready";
+  client.onExit((reason) => {
+    if (state.phase === "failed") return;
+    state.phase = "failed";
+    state.error = reason;
+    console.error(`[vslsp] ${reason}; diagnostics are no longer live`);
+    setTimeout(() => process.exit(1), FAILED_LINGER_MS);
+  });
   client.markReady();
   console.error(`[vslsp] Initial analysis complete. Files with diagnostics: ${store.getSummary().fileCount}`);
 

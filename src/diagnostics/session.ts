@@ -81,6 +81,9 @@ async function startPullSession(
     const notification = config.readyNotification;
     loaded = new Promise<void>((resolve) => client.onServerNotification(notification, () => resolve()));
   }
+  // A crash while loading must fail startup, not wait for a notification that never comes.
+  const crashed = new Promise<never>((_, reject) => client.onExit((reason) => reject(new Error(reason))));
+  crashed.catch(() => {});
   client.onDiagnosticRefresh(() => {
     coordinator.refreshDocuments(client.openUris()).catch(() => {});
     coordinator.refreshWorkspace().catch(() => {});
@@ -94,21 +97,27 @@ async function startPullSession(
 
   const started = Date.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = await Promise.race([
-    loaded.then(() => false),
-    new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), options.readyTimeoutMs); }),
-  ]);
-  clearTimeout(timer);
-  if (timedOut) {
-    await client.stop();
-    throw new Error(
-      `Timed out after ${options.readyTimeoutMs}ms waiting for ${config.language} workspace to load ` +
-      `(${config.readyNotification}). Increase the timeout for very large solutions.`
-    );
-  }
-  console.error(`[vslsp] Workspace loaded in ${Date.now() - started}ms; collecting diagnostics...`);
+  try {
+    const timedOut = await Promise.race([
+      loaded.then(() => false),
+      crashed,
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), options.readyTimeoutMs); }),
+    ]);
+    if (timedOut) {
+      throw new Error(
+        `Timed out after ${options.readyTimeoutMs}ms waiting for ${config.language} workspace to load ` +
+        `(${config.readyNotification}). Increase the timeout for very large solutions.`
+      );
+    }
+    console.error(`[vslsp] Workspace loaded in ${Date.now() - started}ms; collecting diagnostics...`);
 
-  await coordinator.refreshWorkspace();
+    await Promise.race([coordinator.refreshWorkspace(), crashed]);
+  } catch (e) {
+    await client.stop();
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
   console.error(`[vslsp] Initial diagnostics collected in ${Date.now() - started}ms`);
   return { client, driver: coordinator };
 }

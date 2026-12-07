@@ -169,7 +169,10 @@ Pass the path to `tsconfig.json` directly, or the directory containing it — vs
 | `get_daemon_status` | C# | Check if ready (poll this after start_daemon) |
 | `notify_file_changed` | C# | Tell daemon a file was saved to disk |
 | `verify_changes` | C# | Dry-run compile check for proposed edits — daemon required |
-| `get_code_structure` | All | Structured AST code map — types, methods, fields, signatures |
+| `get_code_structure` | All | Structured AST code map — types, methods, fields, signatures, line ranges |
+| `find_symbol` | All (daemon) | Find declarations by name — exact matches first, `Type.Member` narrows |
+| `find_usages` | All (daemon) | All references to a symbol |
+| `read_symbol` | All (daemon) | Source of one declaration (by name or file+line) instead of a whole file |
 
 ## Requirements
 

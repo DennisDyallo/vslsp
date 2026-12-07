@@ -5,7 +5,7 @@ import { z } from "zod";
 
 import { readFileSync } from "fs";
 import { DiagnosticsCollector } from "./src/diagnostics/collector";
-import { query, status, notify, stop, findSymbol, findUsages } from "./src/diagnostics/client";
+import { query, status, notify, stop, findSymbol, findUsages, verifyRemote, readSymbolRemote } from "./src/diagnostics/client";
 import { map } from "./src/code-mapping/mapper";
 import { matchFilePath, calculateSummary } from "./src/core/types";
 import { collectRustDiagnostics } from "./src/diagnostics/rust";
@@ -393,21 +393,16 @@ async function waitForSettle(port: number, settleMs: number, timeoutMs: number =
 }
 
 /**
- * Before reading daemon diagnostics: pull-mode daemons are waited on until their background
- * workspace re-analysis finishes (exact, no guessing); push-mode daemons use settle_ms.
+ * Read daemon diagnostics. Pull-mode daemons (C#) wait server-side for in-flight analysis
+ * (exact, cross-file); push-mode daemons (TS/Rust) use the settle_ms heuristic.
  */
-async function waitForFreshDiagnostics(port: number, settleMs: number, timeoutMs: number = 120000): Promise<void> {
-  const initial = await status(port);
-  if (initial.diagnosticsMode !== "pull") {
-    await waitForSettle(port, settleMs);
-    return;
+async function readDaemonDiagnostics(port: number, opts: { file?: string; summary: boolean; settleMs: number }) {
+  const current = await status(port);
+  if (current.diagnosticsMode === "pull") {
+    return query({ port, file: opts.file, summary: opts.summary, fresh: true, timeoutMs: 120000 });
   }
-  const deadline = Date.now() + timeoutMs;
-  let current = initial;
-  while ((current.pending ?? 0) > 0 && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 200));
-    current = await status(port);
-  }
+  await waitForSettle(port, opts.settleMs);
+  return query({ port, file: opts.file, summary: opts.summary });
 }
 
 /** Enrich raw errors with agent-actionable guidance for common OS error patterns. */
@@ -508,8 +503,7 @@ server.registerTool(
       // --- C# ---
       log("info", "get_diagnostics", { solution, use_daemon, file });
       if (use_daemon) {
-        await waitForFreshDiagnostics(port, settle_ms);
-        const raw = await query({ port, file, summary: false });
+        const raw = await readDaemonDiagnostics(port, { file, summary: false, settleMs: settle_ms });
         const result = applyDiagnosticsFilters(raw.data, severity, limit);
         return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
       }
@@ -569,8 +563,7 @@ server.registerTool(
       if (use_daemon) {
         const lang = detectLanguage(manifestPath);
         const resolvedPort = port ?? getLanguageConfig(lang).defaultPort;
-        await waitForFreshDiagnostics(resolvedPort, settle_ms);
-        const result = await query({ port: resolvedPort, summary: true });
+        const result = await readDaemonDiagnostics(resolvedPort, { summary: true, settleMs: settle_ms });
         return {
           content: [{ type: "text" as const, text: JSON.stringify(result.data, null, 2) }],
         };
@@ -601,7 +594,7 @@ server.registerTool(
     title: "Get Code Structure",
     description:
       "Map code structure using AST analysis. Returns classes, interfaces, methods, " +
-      "properties, records, enums with their signatures, line numbers, base types, and doc comments. " +
+      "properties, records, enums with their signatures, line ranges (lineNumber..endLineNumber), base types, and doc comments. " +
       "Supports C# (via Roslyn), Rust (via syn), and TypeScript (via TS Compiler API). " +
       "Language is auto-detected from file extensions; override with the language param. " +
       "Use this to understand a codebase without reading every file. " +
@@ -917,6 +910,18 @@ server.registerTool(
     },
   },
   async ({ changes, settle_ms, timeout_ms, port }) => {
+    // Pull-mode daemons (C#) run the dry run as one daemon-side transaction:
+    // apply all edits, analyze the complete snapshot, restore exact prior state.
+    try {
+      if ((await status(port)).diagnosticsMode === "pull") {
+        log("info", "verify_changes", { files: changes.map(c => c.file).join(", "), mode: "pull" });
+        return ok(await verifyRemote(port, changes));
+      }
+    } catch (e) {
+      log("error", "tool error", { tool: "verify_changes", message: e instanceof Error ? e.message : String(e) });
+      return err(enrichError(e));
+    }
+
     const release = await acquireVerifyLock();
     const paths: string[] = [];
     try {
@@ -985,6 +990,7 @@ server.registerTool(
       "Returns matching classes, methods, interfaces, fields, and properties with their " +
       "file locations and line numbers. REQUIRES a running daemon (call start_daemon first). " +
       "Use this instead of grep to find type definitions and method declarations. " +
+      "Exact name matches are listed first; 'Type.Member' narrows by container. Follow up with read_symbol to read one. " +
       "Default port 7850 (C#) — use 7851 for TypeScript or 7852 for Rust.",
     inputSchema: {
       query: z.string().describe("Symbol name or partial name to search for"),
@@ -1083,6 +1089,48 @@ server.registerTool(
   }
 );
 
+
+// ── read_symbol ──────────────────────────────────────────────────────────
+
+server.registerTool(
+  "read_symbol",
+  {
+    title: "Read Symbol Source",
+    description:
+      "Read the exact source of ONE declaration (method, property, class, function…) instead of a whole file. " +
+      "Give a name — 'Greet', 'Greeter.Greet', 'module::Type::method' — or file + line (e.g. from find_symbol, " +
+      "find_usages, get_code_structure or a diagnostic). Returns the declaration with its doc comment/attributes, " +
+      "file and 1-based startLine/endLine. Ambiguous names return candidates (found:false, ambiguous:true) — " +
+      "retry with file+line or a qualified name. Declarations longer than max_lines are truncated and include an " +
+      "outline of their members with line ranges, so you can read just the member you need. " +
+      "Reflects unsaved in-memory edits the daemon knows about. REQUIRES a running daemon. " +
+      "Default port 7850 (C#) — use 7851 for TypeScript or 7852 for Rust.",
+    inputSchema: {
+      symbol: z.string().optional().describe("Symbol name, optionally qualified: 'Type.Member' or 'a::B::c'"),
+      file: z.string().optional().describe("Absolute file path (use with line)"),
+      line: z.number().optional().describe("1-indexed line inside or on the declaration"),
+      column: z.number().optional().describe("1-indexed column (optional; defaults to first non-space character)"),
+      max_lines: z.number().optional().default(200).describe("Truncate longer declarations and return a member outline. Default 200."),
+      port: z.number().optional().default(DEFAULT_PORT).describe("Daemon port"),
+    },
+    annotations: {
+      title: "Read Symbol Source",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  async ({ symbol, file, line, column, max_lines, port }) => {
+    try {
+      if (!symbol && !(file && line)) return err("Provide symbol, or file + line.");
+      const result = await readSymbolRemote(port, { query: symbol, file, line, column, maxLines: max_lines });
+      return ok(result);
+    } catch (e) {
+      return err(enrichError(e));
+    }
+  }
+);
 
 // --- Start server ---
 

@@ -45,9 +45,9 @@ function toPath(uriOrPath: string): string {
   return uriOrPath.startsWith("file://") ? fileURLToPath(uriOrPath) : uriOrPath;
 }
 
-/** Range covering the whole of `text`, in LSP (UTF-16) coordinates. */
+/** Range covering the whole of `text`, in LSP (UTF-16) coordinates. LSP line breaks: \r\n, \r, \n. */
 export function fullDocumentRange(text: string) {
-  const lines = text.split("\n");
+  const lines = text.split(/\r\n|\r|\n/);
   const last = lines[lines.length - 1] ?? "";
   return {
     start: { line: 0, character: 0 },
@@ -63,6 +63,8 @@ export class LSPClient {
   private registrations: Map<string, { method: string; registerOptions: any }> = new Map();
   private notificationHandlers: Map<string, Array<(params: any) => void>> = new Map();
   private refreshHandler: (() => void) | null = null;
+  private exitHandlers: Array<(reason: string) => void> = [];
+  private exited: string | null = null;
   private changeSyncKind: number = TEXT_DOCUMENT_SYNC_FULL;
   private _isReady: boolean = false;
   private readyPromise: Promise<void> | null = null;
@@ -124,6 +126,8 @@ export class LSPClient {
       this.connection?.dispose();
       this.connection = null;
       this.process = null;
+      this.exited = `language server exited (code=${code}, signal=${signal})`;
+      for (const handler of this.exitHandlers) handler(this.exited);
     });
 
     this.connection = createMessageConnection(
@@ -201,6 +205,7 @@ export class LSPClient {
             dataSupport: true,
           },
           synchronization: { didSave: true, dynamicRegistration: false },
+          documentSymbol: { hierarchicalDocumentSymbolSupport: true },
           ...(pull ? { diagnostic: { dynamicRegistration: true, relatedDocumentSupport: false } } : {}),
         },
         workspace: {
@@ -232,6 +237,12 @@ export class LSPClient {
     this.notificationHandlers.set(method, handlers);
   }
 
+  /** Called once if the server process exits (crash or after stop()). */
+  onExit(handler: (reason: string) => void): void {
+    if (this.exited) handler(this.exited);
+    else this.exitHandlers.push(handler);
+  }
+
   /** Called when the server asks the client to re-pull diagnostics. */
   onDiagnosticRefresh(handler: () => void): void {
     this.refreshHandler = handler;
@@ -253,6 +264,11 @@ export class LSPClient {
 
   isOpen(uri: string): boolean {
     return this.documents.has(toFileUri(uri));
+  }
+
+  /** In-memory text of an open document, or undefined if it isn't open. */
+  getOpenText(uri: string): string | undefined {
+    return this.documents.get(toFileUri(uri))?.text;
   }
 
   openUris(): string[] {
@@ -353,13 +369,23 @@ export class LSPClient {
   ): Promise<WorkspaceDiagnosticItem[]> {
     if (!this.connection) throw new Error("Connection not established");
     const cts = new CancellationTokenSource();
-    const timer = setTimeout(() => cts.cancel(), timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Hard local deadline: a server that ignores cancellation must not hang the caller.
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        cts.cancel();
+        reject(new Error(`workspace/diagnostic timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
     try {
-      const report: any = await this.connection.sendRequest(
-        "workspace/diagnostic",
-        { ...(identifier ? { identifier } : {}), previousResultIds },
-        cts.token,
-      );
+      const report: any = await Promise.race([
+        this.connection.sendRequest(
+          "workspace/diagnostic",
+          { ...(identifier ? { identifier } : {}), previousResultIds },
+          cts.token,
+        ),
+        deadline,
+      ]);
       return (report?.items ?? []).map((item: any) => ({
         uri: item.uri,
         kind: item.kind === "unchanged" ? "unchanged" : "full",
@@ -370,6 +396,17 @@ export class LSPClient {
       clearTimeout(timer);
       cts.dispose();
     }
+  }
+
+  /** Hierarchical document symbols (full declaration ranges). Opens the document if needed. */
+  async documentSymbols(uri: string): Promise<any[]> {
+    if (!this.connection) throw new Error("Connection not established");
+    const fileUri = toFileUri(uri);
+    await this.didOpen(fileUri);
+    const result = await this.connection.sendRequest("textDocument/documentSymbol", {
+      textDocument: { uri: fileUri },
+    });
+    return (result as any[]) ?? [];
   }
 
   async workspaceSymbol(query: string): Promise<any[]> {

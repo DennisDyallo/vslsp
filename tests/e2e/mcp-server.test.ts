@@ -42,6 +42,7 @@ const EXPECTED_TOOLS = [
   "verify_changes",
   "find_symbol",
   "find_usages",
+  "read_symbol",
 ];
 
 let client: Client;
@@ -185,7 +186,7 @@ describe("MCP Server Handshake", () => {
     const { tools } = await client.listTools();
 
     // Exact count
-    expect(tools).toBeArrayOfSize(10);
+    expect(tools).toBeArrayOfSize(EXPECTED_TOOLS.length);
 
     // All expected names present
     const names = tools.map((t) => t.name).sort();
@@ -933,7 +934,7 @@ describe("server error resilience", () => {
 
     // Valid request after three errors — server must still work
     const { tools } = await client.listTools();
-    expect(tools).toBeArrayOfSize(10);
+    expect(tools).toBeArrayOfSize(EXPECTED_TOOLS.length);
 
     // Valid tool call after errors — confirm full functionality
     const statusResult = await client.callTool({
@@ -1018,10 +1019,60 @@ describe.skipIf(!roslynAvailable)("C# via MCP (integration, Roslyn)", () => {
         name: "find_symbol",
         arguments: { query: "Greeter", port: DAEMON_PORT },
       }));
-      expect(symbols.symbols.some((s: any) => s.name === "Greeter")).toBe(true);
+      expect(symbols.symbols[0].name).toBe("Greeter"); // exact match ranked first
+
+      const read = parseToolResult(await client.callTool({
+        name: "read_symbol",
+        arguments: { symbol: "Greeter.Greet", port: DAEMON_PORT },
+      }));
+      expect(read.found).toBe(true);
+      expect(read.source).toContain("Hello, {name}");
+      expect(read.file).toBe(GREETER);
     } finally {
       const stopResult = await client.callTool({ name: "stop_daemon", arguments: { port: DAEMON_PORT } });
       expect(stopResult.isError).toBeFalsy();
     }
   }, 240_000);
+});
+
+// --- Push-mode daemon (TypeScript) — guards the shared LSP client against regressions ---
+
+describe("TypeScript daemon via MCP (push mode)", () => {
+  const DAEMON_PORT = 17861;
+  const daemonDiagnostics = async (file: string) =>
+    (await (await fetch(`http://127.0.0.1:${DAEMON_PORT}/diagnostics?file=${encodeURIComponent(file)}`)).json()) as any;
+
+  test("start → edit in memory → error published → fix → clean → stop", async () => {
+    const tsconfig = join(FIXTURE_DIR, "tsconfig.json");
+    const cleanFile = join(FIXTURE_DIR, "src/clean.ts");
+    const start = await client.callTool({ name: "start_daemon", arguments: { project: tsconfig, port: DAEMON_PORT } });
+    expect(start.isError).toBeFalsy();
+
+    try {
+      const deadline = Date.now() + 90_000;
+      let statusData: any;
+      while (Date.now() < deadline) {
+        statusData = parseToolResult(await client.callTool({ name: "get_daemon_status", arguments: { port: DAEMON_PORT } }));
+        if (statusData.ready === true || statusData.status === "error") break;
+        await Bun.sleep(1000);
+      }
+      expect(statusData.ready).toBe(true);
+      expect(statusData.diagnosticsMode).toBe("push");
+
+      const original = readFileSync(cleanFile, "utf8");
+      await client.callTool({
+        name: "notify_file_changed",
+        arguments: { file: cleanFile, content: original + "\nconst bad: number = 'x';\n", port: DAEMON_PORT, settle_ms: 1500 },
+      });
+      expect((await daemonDiagnostics(cleanFile)).summary.errors).toBeGreaterThan(0);
+
+      await client.callTool({
+        name: "notify_file_changed",
+        arguments: { file: cleanFile, content: original, port: DAEMON_PORT, settle_ms: 1500 },
+      });
+      expect((await daemonDiagnostics(cleanFile)).summary.errors).toBe(0);
+    } finally {
+      await client.callTool({ name: "stop_daemon", arguments: { port: DAEMON_PORT } });
+    }
+  }, 120_000);
 });

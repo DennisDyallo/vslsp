@@ -1,6 +1,6 @@
 # vslsp — Agent Reference
 
-MCP server version: **2.0.0** | Tools: **10** | Languages: C#, Rust, TypeScript
+MCP server version: **2.0.0** | Tools: **11** | Languages: C#, Rust, TypeScript
 
 C# is served by Microsoft's Roslyn language server (`roslyn-language-server`, the server behind C# Dev Kit) — full C# 14 / .NET 10 support. OmniSharp was removed in 2.0.
 
@@ -31,7 +31,20 @@ For Rust/TypeScript, `get_diagnostics` IS the summary (already compact when clea
 > - **C# (pull mode):** no guessing needed. `notify_file_changed` returns once the changed file is re-analyzed; daemon `get_diagnostics`/`get_diagnostics_summary` automatically wait for the background solution-wide re-analysis (cross-file errors) to finish. `settle_ms` is ignored.
 > - **TypeScript/Rust (push mode):** after writing files, pass `settle_ms: 3000` to `notify_file_changed` or `get_diagnostics`, or you may read stale results.
 
-### Step 3 — understand unfamiliar code (use sparingly, always filter)
+### Step 3 — read only what you need
+
+With a daemon running, don't read whole files:
+
+```
+find_symbol({ query: "ApduCommand" })                 ← exact matches first; "Type.Member" narrows
+read_symbol({ symbol: "ApduCommand.Le" })             ← just that declaration + doc comment, with line range
+read_symbol({ file: "/abs/File.cs", line: 120 })      ← the declaration enclosing a diagnostic/usage line
+```
+
+Large types come back truncated (`max_lines`, default 200) with an `outline` of member line ranges — drill into one member next.
+Without a daemon, `get_code_structure` members carry `lineNumber..endLineNumber`, so a ranged file read gets exactly one member.
+
+### Step 4 — understand unfamiliar code (use sparingly, always filter)
 
 `get_code_structure` returns full AST output — filter it or it will be enormous.
 
@@ -214,6 +227,16 @@ get_code_structure(path, language?, depth?, file_filter?, max_files?, format?, v
 ### Navigation (all languages — requires running daemon)
 
 ```
+read_symbol(symbol? | file + line [+ column], max_lines?, port?)
+  → { found: true, name, kind, container, file, startLine, endLine, source, truncated, outline? }
+  → { found: false, ambiguous, message, candidates: [{ name, kind, file, line, column, containerName }] }
+  symbol:    "Greet", "Greeter.Greet", "module::Type::method" (call parens/generics ignored)
+  file+line: any line inside the declaration (e.g. from a diagnostic or find_usages)
+  source includes leading doc comments/attributes; reflects unsaved in-memory edits
+  max_lines: default 200 — longer declarations are truncated and include a member outline
+```
+
+```
 find_symbol(query, kind?, limit?, port?)
   → { symbols: [{ name, kind, file, line, column, containerName? }], count }
   query:  symbol name or partial name to search for
@@ -265,9 +288,11 @@ Every member always emits all fields (no nulls):
 ```typescript
 {
   type: "Class"|"Struct"|"Enum"|"Variant"|"Field"|"Property"|"Method"|"Const"|
-        "Constructor"|"Record"|"Interface"|"Trait"|"Impl"|"Fn"|"Mod"|"Namespace"|"Type",
+        "Constructor"|"Record"|"Interface"|"Trait"|"Impl"|"Fn"|"Mod"|"Namespace"|"Type"|
+        "Extension",               // C# 14 extension block — children are the extension members
   signature: string,         // includes visibility + modifiers verbatim
   lineNumber: number,
+  endLineNumber: number,     // last line of the declaration (inclusive)
   isStatic: boolean,
   visibility: "public"|"private"|"internal"|"protected"|"protected internal"|"crate"|"restricted(path)",
   docString: string,         // "" if none
@@ -319,6 +344,9 @@ Every member always emits all fields (no nulls):
 | `src/diagnostics/session.ts` | Starts a language server and loads the workspace (shared by daemon + one-shot) |
 | `src/diagnostics/pull.ts` | `PullDiagnosticsCoordinator` — drives LSP 3.17 pull diagnostics into the store |
 | `src/diagnostics/collector.ts` | One-shot C# diagnostics collection |
+| `src/diagnostics/verify.ts` | Transactional dry run (apply all → analyze snapshot → restore exact prior state) |
+| `src/diagnostics/read-symbol.ts` | `read_symbol` / ranked `find_symbol` via workspace + document symbols |
+| `src/core/symbol-source.ts` | Pure helpers: declaration lookup, source slicing, name ranking |
 | `src/diagnostics/client.ts` | HTTP client for daemon (query/notify/stop/status) |
 | `src/diagnostics/http.ts` | Daemon HTTP server |
 | `src/diagnostics/rust.ts` | `collectRustDiagnostics()` via `cargo check --message-format=json` |
@@ -359,7 +387,7 @@ bun build --compile tools/ts-mapper/main.ts --outfile TSMapper
 ## Verify Correctness (Dev)
 
 ```bash
-# Tool count (must be 10)
+# Tool count (must be 11)
 grep -c "registerTool" mcp.ts
 
 # TypeScript clean

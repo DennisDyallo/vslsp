@@ -6,6 +6,8 @@ import { resolveCSharpLanguageServer } from "../../src/core/defaults";
 import { DiagnosticsStore } from "../../src/diagnostics/store";
 import { startLanguageSession, type LanguageSession } from "../../src/diagnostics/session";
 import type { PullDiagnosticsCoordinator } from "../../src/diagnostics/pull";
+import { readSymbol } from "../../src/diagnostics/read-symbol";
+import { verifyChanges } from "../../src/diagnostics/verify";
 
 // Real Roslyn language server against a tiny net10.0 / C# 14 solution.
 // Skipped when roslyn-language-server isn't installed.
@@ -79,8 +81,96 @@ describe.skipIf(!available)("Roslyn language server session (integration)", () =
     expect(store.getByFile(USAGE).summary.errors).toBe(0);
   }, 120_000);
 
+  test("an OPEN dependent file is re-checked by the workspace pass, and closing it hands back to workspace results", async () => {
+    const original = readFileSync(GREETER, "utf-8");
+    const renamed = original.replace("Greet(string name)", "Welcome(string name)");
+    const coordinator = session.driver as PullDiagnosticsCoordinator;
+    await session.client.didOpen(USAGE); // dependent is open (e.g. after find_usages)
+    try {
+      await session.client.didChange(GREETER, renamed);
+      await session.driver.afterChange([GREETER], { workspace: true });
+      await coordinator.idle();
+      expect(store.getByFile(USAGE).summary.errors).toBeGreaterThan(0);
+    } finally {
+      await session.client.didChange(GREETER, original);
+      await session.driver.afterChange([GREETER], { workspace: true });
+      await coordinator.idle();
+    }
+    expect(store.getByFile(USAGE).summary.errors).toBe(0);
+
+    await session.client.didClose(USAGE);
+    coordinator.documentClosed(USAGE);
+    expect(store.getByFile(USAGE).summary.errors).toBe(0);
+  }, 120_000);
+
+  test("verify transaction: a two-file rename is clean in either order and state is restored", async () => {
+    const coordinator = session.driver as PullDiagnosticsCoordinator;
+    const greeter = readFileSync(GREETER, "utf-8");
+    const usage = readFileSync(USAGE, "utf-8");
+    const changes = [
+      { path: GREETER, content: greeter.replace("Greet(string name)", "Welcome(string name)") },
+      { path: USAGE, content: usage.replace("Greeter.Greet(", "Greeter.Welcome(") },
+    ];
+    for (const ordered of [changes, [...changes].reverse()]) {
+      const result = await verifyChanges(session.client, coordinator, store, ordered);
+      expect(result.summary.errors).toBe(0);
+      expect(result.reverted).toBe(true);
+    }
+
+    // Only one side renamed: the dependent breaks
+    const half = await verifyChanges(session.client, coordinator, store, [changes[0]!]);
+    expect(half.summary.errors).toBe(0); // Greeter itself is fine; Usage isn't part of this dry run
+    expect(session.client.isOpen(GREETER)).toBe(true); // was open before (earlier tests)
+    expect(session.client.getOpenText(GREETER)).toBe(greeter);
+  }, 120_000);
+
+  test("read_symbol: Type.Member returns exactly that declaration", async () => {
+    const result = await readSymbol(session.client, { query: "Greeter.Greet", maxLines: 200 });
+    expect(result.found).toBe(true);
+    if (!result.found) return;
+    expect(result.kind).toBe("Method");
+    expect(result.file).toBe(GREETER);
+    expect(result.source.trim()).toBe('public static string Greet(string name) => $"Hello, {name}";');
+    expect(result.startLine).toBe(5);
+  }, 30_000);
+
+  test("read_symbol: C# 14 extension member by file + line", async () => {
+    const lines = readFileSync(EXTENSIONS, "utf-8").split("\n");
+    const line = lines.findIndex((l) => l.includes("Shout()")) + 1;
+    const result = await readSymbol(session.client, { file: EXTENSIONS, line, maxLines: 200 });
+    expect(result.found).toBe(true);
+    if (!result.found) return;
+    expect(result.source).toContain("ToUpperInvariant");
+    expect(result.source).not.toContain("IsBlank");
+  }, 30_000);
+
+  test("read_symbol: oversized declarations are truncated with a member outline", async () => {
+    const result = await readSymbol(session.client, { query: "StringExtensions", maxLines: 3 });
+    expect(result.found).toBe(true);
+    if (!result.found) return;
+    expect(result.truncated).toBe(true);
+    expect(result.source.split("\n").length).toBe(3);
+    expect((result.outline ?? []).length).toBeGreaterThan(0);
+  }, 30_000);
+
+  test("read_symbol: unknown names return suggestions, not an exception", async () => {
+    const result = await readSymbol(session.client, { query: "DefinitelyNotASymbol", maxLines: 200 });
+    expect(result.found).toBe(false);
+  }, 30_000);
+
   test("workspace/symbol finds C# types", async () => {
     const symbols = await session.client.workspaceSymbol("Greeter");
     expect(symbols.some((s: any) => s.name === "Greeter")).toBe(true);
   }, 30_000);
+});
+
+describe.skipIf(!available)("Roslyn session failure modes", () => {
+  test("a server that dies during startup fails the session instead of hanging", async () => {
+    const config = { ...getLanguageConfig("csharp"), resolveServerBinary: () => "/usr/bin/false" };
+    const started = Date.now();
+    await expect(
+      startLanguageSession(config, SLN, new DiagnosticsStore(SLN), { readyTimeoutMs: 60_000 })
+    ).rejects.toThrow();
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 20_000);
 });

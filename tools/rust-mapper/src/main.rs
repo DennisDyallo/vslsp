@@ -3,6 +3,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use syn::spanned::Spanned;
 use syn::visit::Visit;
 use walkdir::WalkDir;
 
@@ -37,6 +38,8 @@ struct CodeMember {
     kind: String,
     signature: String,
     line_number: usize,
+    /// Last line of the item (inclusive) — lets agents read exactly lineNumber..endLineNumber.
+    end_line_number: usize,
     is_static: bool,
     visibility: String,
     doc_string: String,
@@ -410,6 +413,7 @@ fn field_to_member(field: &syn::Field, idx: usize) -> CodeMember {
             .as_ref()
             .map(|i| span_line(i.span()))
             .unwrap_or(0),
+        end_line_number: field.span().end().line,
         is_static: false,
         visibility: vis,
         doc_string: extract_doc(&field.attrs),
@@ -443,6 +447,7 @@ fn variant_to_member(variant: &syn::Variant) -> CodeMember {
         kind: "Variant".into(),
         signature: sig,
         line_number: span_line(variant.ident.span()),
+        end_line_number: variant.span().end().line,
         is_static: false,
         visibility: "public".into(), // enum variants are always public
         doc_string: extract_doc(&variant.attrs),
@@ -512,6 +517,7 @@ impl<'ast> Visit<'ast> for StructureCollector {
             kind: "Fn".into(),
             signature: fn_signature(node),
             line_number: span_line(node.sig.ident.span()),
+            end_line_number: node.span().end().line,
             is_static: true,
             visibility: visibility_to_string(&node.vis),
             doc_string: extract_doc(&node.attrs),
@@ -546,6 +552,7 @@ impl<'ast> Visit<'ast> for StructureCollector {
             kind: "Struct".into(),
             signature: format!("{}struct {}", vis_pre, name),
             line_number: span_line(node.ident.span()),
+            end_line_number: node.span().end().line,
             is_static: false,
             visibility: vis,
             doc_string: extract_doc(&node.attrs),
@@ -565,6 +572,7 @@ impl<'ast> Visit<'ast> for StructureCollector {
             kind: "Enum".into(),
             signature: format!("{}enum {}", vis_pre, name),
             line_number: span_line(node.ident.span()),
+            end_line_number: node.span().end().line,
             is_static: false,
             visibility: vis,
             doc_string: extract_doc(&node.attrs),
@@ -604,6 +612,7 @@ impl<'ast> Visit<'ast> for StructureCollector {
                         kind: "Fn".into(),
                         signature: trait_method_signature(m),
                         line_number: span_line(m.sig.ident.span()),
+                        end_line_number: m.span().end().line,
                         is_static,
                         visibility: "public".into(), // trait items are always public
                         doc_string: extract_doc(&m.attrs),
@@ -625,6 +634,7 @@ impl<'ast> Visit<'ast> for StructureCollector {
                 generics_to_string(&node.generics)
             ),
             line_number: span_line(node.ident.span()),
+            end_line_number: node.span().end().line,
             is_static: false,
             visibility: vis,
             doc_string: extract_doc(&node.attrs),
@@ -660,6 +670,7 @@ impl<'ast> Visit<'ast> for StructureCollector {
                         kind: "Fn".into(),
                         signature: method_sig,
                         line_number: span_line(m.sig.ident.span()),
+                        end_line_number: m.span().end().line,
                         is_static,
                         visibility: visibility_to_string(&m.vis),
                         doc_string: extract_doc(&m.attrs),
@@ -679,6 +690,7 @@ impl<'ast> Visit<'ast> for StructureCollector {
             kind: "Impl".into(),
             signature: sig,
             line_number: line,
+            end_line_number: node.span().end().line,
             is_static: false,
             visibility: "private".into(), // impl blocks have no visibility
             doc_string: String::new(),
@@ -723,6 +735,7 @@ impl<'ast> Visit<'ast> for StructureCollector {
             kind: "Mod".into(),
             signature: format!("{}mod {}", vis_pre, name),
             line_number: line,
+            end_line_number: node.span().end().line,
             is_static: false,
             visibility: vis,
             doc_string: extract_doc(&node.attrs),
@@ -742,6 +755,7 @@ impl<'ast> Visit<'ast> for StructureCollector {
             kind: "Const".into(),
             signature: format!("{}const {}: {}", vis_pre, name, ty),
             line_number: span_line(node.ident.span()),
+            end_line_number: node.span().end().line,
             is_static: false,
             visibility: vis,
             doc_string: extract_doc(&node.attrs),
@@ -761,6 +775,7 @@ impl<'ast> Visit<'ast> for StructureCollector {
             kind: "Static".into(),
             signature: format!("{}static {}: {}", vis_pre, name, ty),
             line_number: span_line(node.ident.span()),
+            end_line_number: node.span().end().line,
             is_static: false,
             visibility: vis,
             doc_string: extract_doc(&node.attrs),
@@ -805,7 +820,9 @@ fn collect_rs_files(root: &Path) -> Vec<PathBuf> {
         .filter_entry(|e| {
             if e.file_type().is_dir() {
                 let name = e.file_name().to_string_lossy();
-                !SKIP_DIRS.iter().any(|skip| *skip == name.as_ref())
+                // Hidden dirs (.git, .claude worktrees, …) never hold project sources; the root may be "."
+                let hidden = e.depth() > 0 && name.starts_with('.');
+                !hidden && !SKIP_DIRS.iter().any(|skip| *skip == name.as_ref())
             } else {
                 true
             }

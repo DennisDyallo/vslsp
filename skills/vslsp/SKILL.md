@@ -4,26 +4,35 @@ description: "vslsp workflow guide — how to use the vslsp MCP tools for C#, Ru
 
 # vslsp Skill
 
-You have access to the `vslsp` MCP server with 10 tools for diagnostics and code structure analysis. This skill tells you how to use them correctly together.
+You have access to the `vslsp` MCP server with 11 tools for diagnostics, code structure, and symbol navigation. This skill tells you how to use them correctly together.
 
 ---
 
 ## Decision: which tool to call first
 
-**Always start with `get_code_structure`** on the project directory before editing anything.  
-It returns every class, method, field, and type with signatures and line numbers — replacing the need to read individual source files.
+**Orient with `get_code_structure`, always filtered** — every class, method, field and type with signatures and line ranges (`lineNumber..endLineNumber`):
 
 ```
-mcp__vslsp__get_code_structure({ path: "/absolute/path/to/project" })
+mcp__vslsp__get_code_structure({ path: "/abs/path/to/project", language: "csharp", depth: "signatures", file_filter: "src/Core/**" })
 ```
+
+**Then read only what you need** (daemon running):
+
+```
+mcp__vslsp__find_symbol({ query: "ApduCommand" })            // exact matches first
+mcp__vslsp__read_symbol({ symbol: "ApduCommand.Le" })        // one declaration + its doc comment
+mcp__vslsp__read_symbol({ file: "/abs/File.cs", line: 120 }) // the declaration around a diagnostic/usage
+```
+
+`read_symbol` truncates long types (default 200 lines) and returns an `outline` of member line ranges — read the member you need next instead of the whole file.
 
 Then pick the workflow for the language you're editing:
 
 | Language | Before writing | After writing |
 |----------|---------------|---------------|
 | C# | `verify_changes` (daemon required) | `get_diagnostics` |
-| Rust | — | `get_rust_diagnostics` |
-| TypeScript | — | `get_ts_diagnostics` |
+| Rust | — | `get_diagnostics({ manifest })` |
+| TypeScript | — | `get_diagnostics({ project })` |
 
 ---
 
@@ -88,7 +97,7 @@ mcp__vslsp__get_diagnostics({ solution: "/abs/path/Project.sln" })
 
 2. Edit files on disk
 
-3. mcp__vslsp__get_rust_diagnostics({ manifest: "/abs/path/to/Cargo.toml" })
+3. mcp__vslsp__get_diagnostics({ manifest: "/abs/path/to/Cargo.toml" })
    → result.clean === true means no errors
 ```
 
@@ -104,7 +113,7 @@ For tests/benches: pass `all_targets: true`.
 
 2. Edit files on disk
 
-3. mcp__vslsp__get_ts_diagnostics({ project: "/abs/path/to/tsconfig.json" })
+3. mcp__vslsp__get_diagnostics({ project: "/abs/path/to/tsconfig.json" })
    → result.clean === true means no errors
 ```
 

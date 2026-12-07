@@ -181,14 +181,126 @@ describe("PullDiagnosticsCoordinator", () => {
     expect(client.workspaceCalls.length).toBe(1);
   });
 
-  test("a failing workspace pull does not leave pending stuck", async () => {
+  test("a failing workspace pull rejects, records lastError, and does not leave pending stuck", async () => {
     const client = new FakeClient();
     client.pullWorkspaceDiagnostics = async () => { throw new Error("boom"); };
     const store = new DiagnosticsStore("/repo/X.sln");
     const coordinator = makeCoordinator(client, store);
 
-    await coordinator.refreshWorkspace();
+    await expect(coordinator.refreshWorkspace()).rejects.toThrow("boom");
     expect(coordinator.pending()).toBe(0);
+    expect(coordinator.lastError()).toContain("boom");
+  });
+
+  test("a successful workspace pass clears lastError", async () => {
+    const client = new FakeClient();
+    const original = client.pullWorkspaceDiagnostics.bind(client);
+    client.pullWorkspaceDiagnostics = async () => { throw new Error("boom"); };
+    const store = new DiagnosticsStore("/repo/X.sln");
+    const coordinator = makeCoordinator(client, store);
+    await coordinator.refreshWorkspace().catch(() => {});
+
+    client.pullWorkspaceDiagnostics = original;
+    await coordinator.refreshWorkspace();
+    expect(coordinator.lastError()).toBeNull();
+  });
+
+  test("a failed document provider keeps its previous results and rejects", async () => {
+    const client = new FakeClient();
+    const store = new DiagnosticsStore("/repo/X.sln");
+    const coordinator = makeCoordinator(client, store);
+    client.documentReports.set(`${A}|DocumentCompilerSemantic`, [diag("real semantic error")]);
+    await coordinator.refreshDocuments([A]);
+
+    const original = client.pullDocumentDiagnostics.bind(client);
+    client.pullDocumentDiagnostics = async (uri, identifier) => {
+      if (identifier === "DocumentCompilerSemantic") throw new Error("cancelled");
+      return original(uri, identifier);
+    };
+
+    await expect(coordinator.refreshDocuments([A])).rejects.toThrow("cancelled");
+    expect(store.getByFile("/repo/A.cs").summary.errors).toBe(1); // not erased
+  });
+
+  test("afterChange rejects when the changed file could not be analyzed", async () => {
+    const client = new FakeClient();
+    client.pullDocumentDiagnostics = async () => { throw new Error("server gone"); };
+    const coordinator = makeCoordinator(client, new DiagnosticsStore("/repo/X.sln"));
+
+    await expect(coordinator.afterChange(["/repo/A.cs"], { workspace: false })).rejects.toThrow("server gone");
+    expect(coordinator.pending()).toBe(0);
+  });
+
+  test("a superseded document pull never overwrites newer results", async () => {
+    const client = new FakeClient();
+    const store = new DiagnosticsStore("/repo/X.sln");
+    const coordinator = makeCoordinator(client, store);
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>((r) => (releaseOld = r));
+    let call = 0;
+    client.pullDocumentDiagnostics = async (uri) => {
+      client.open.add(uri);
+      const mine = ++call;
+      if (mine <= 2) { await oldGate; return [diag("stale error")]; } // first refresh: 2 identifiers
+      return [];
+    };
+
+    const older = coordinator.refreshDocuments([A]);
+    await coordinator.refreshDocuments([A]); // newer: clean
+    releaseOld();
+    await older;
+
+    expect(store.getByFile("/repo/A.cs").summary.errors).toBe(0);
+  });
+
+  test("idle() does not resolve between afterChange's document pass and its workspace pass", async () => {
+    const client = new FakeClient();
+    client.workspaceDelayMs = 30;
+    const coordinator = makeCoordinator(client, new DiagnosticsStore("/repo/X.sln"));
+
+    const change = coordinator.afterChange(["/repo/A.cs"], { workspace: true });
+    await coordinator.idle(); // called before afterChange settles
+    await change;
+
+    expect(client.workspaceCalls.length).toBe(1);
+    expect(coordinator.pending()).toBe(0);
+  });
+
+  test("idle(timeout) rejects while work is still running", async () => {
+    const client = new FakeClient();
+    client.workspaceDelayMs = 200;
+    const coordinator = makeCoordinator(client, new DiagnosticsStore("/repo/X.sln"));
+    const run = coordinator.refreshWorkspace();
+
+    await expect(coordinator.idle(20)).rejects.toThrow("still running");
+    await run;
+  });
+
+  test("a workspace pass also re-pulls open documents (they may depend on the change)", async () => {
+    const client = new FakeClient();
+    const store = new DiagnosticsStore("/repo/X.sln");
+    const coordinator = makeCoordinator(client, store);
+    await coordinator.refreshDocuments([B]); // B is open and clean
+    client.documentReports.set(`${B}|DocumentCompilerSemantic`, [diag("B broke because A changed")]);
+
+    await coordinator.refreshWorkspace();
+
+    expect(store.getByFile("/repo/B.cs").summary.errors).toBe(1);
+  });
+
+  test("closing a document republishes its workspace results", async () => {
+    const client = new FakeClient();
+    const store = new DiagnosticsStore("/repo/X.sln");
+    const coordinator = makeCoordinator(client, store);
+    client.workspaceReports = [{ uri: A, kind: "full", resultId: "1", items: [diag("on disk error")] }];
+    await coordinator.refreshWorkspace();
+    await coordinator.refreshDocuments([A]); // opened, clean in memory
+    expect(store.getByFile("/repo/A.cs").summary.errors).toBe(0);
+
+    client.open.delete(A);
+    coordinator.documentClosed(A);
+
+    expect(store.getByFile("/repo/A.cs").summary.errors).toBe(1);
   });
 
   test("each store write bumps updateCount so legacy settle logic still observes changes", async () => {
