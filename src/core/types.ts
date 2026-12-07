@@ -127,7 +127,7 @@ export function diagnosticToEntry(diag: Diagnostic): DiagnosticEntry {
     column: diag.range.start.character + 1,
     endLine: diag.range.end.line + 1,
     endColumn: diag.range.end.character + 1,
-    message: diag.message,
+    message: typeof diag.message === "string" ? diag.message : diag.message.value,
     code,
     source: diag.source,
   };

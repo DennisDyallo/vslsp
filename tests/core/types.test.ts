@@ -71,6 +71,15 @@ describe("diagnosticToEntry", () => {
     expect(entry.message).toBe("CS0246: type 'Foo' not found");
   });
 
+  test("keeps markup diagnostic messages as strings", () => {
+    const entry = diagnosticToEntry({
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },
+      message: { kind: "markdown", value: "Use `string` here." },
+    });
+
+    expect(entry.message).toBe("Use `string` here.");
+  });
+
   test("handles diagnostic with object-shaped code", () => {
     const entry = diagnosticToEntry({
       range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },

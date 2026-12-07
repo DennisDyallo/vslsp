@@ -20,8 +20,8 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
     "chokidar": "^5.0.0",
-    "vscode-jsonrpc": "^8.2.1",
-    "vscode-languageserver-protocol": "^3.17.5",
+    "vscode-jsonrpc": "^10.0.2",
+    "vscode-languageserver-protocol": "^3.18.7",
     "zod": "4.6.7"
   }
 }
