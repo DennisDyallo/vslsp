@@ -63,6 +63,16 @@ function fail(msg: string): never {
   process.exit(1);
 }
 
+function signLocalBinary(binary: string): void {
+  if (process.platform !== "darwin") return;
+  run("codesign", ["--force", "--sign", "-", binary], {
+    failMessage: `Failed to sign local binary: ${binary}`,
+  });
+  run("codesign", ["-v", binary], {
+    failMessage: `Failed to verify signature of local binary: ${binary}`,
+  });
+}
+
 // ── 1. Parse version arg ───────────────────────────────────────────────────
 
 const version = process.argv[2];
@@ -179,23 +189,27 @@ console.log(`  ✓ Tagged and pushed v${version} → CI release job triggered`);
 // ── 5. Deploy local binaries ───────────────────────────────────────────────
 
 const INSTALL_DIR = join(homedir(), ".local", "share", "vslsp");
+const mcpBinary = join(INSTALL_DIR, "vslsp-mcp");
+const cliBinary = join(INSTALL_DIR, "vslsp");
 
 console.log("\n→ Building and deploying local binaries...");
 
 runPassthrough(
   "bun",
-  ["build", "mcp.ts", "--compile", "--outfile", join(INSTALL_DIR, "vslsp-mcp")],
+  ["build", "mcp.ts", "--compile", "--outfile", mcpBinary],
   { failMessage: "Failed to build vslsp-mcp" }
 );
+signLocalBinary(mcpBinary);
 console.log("  ✓ vslsp-mcp deployed");
 
 runPassthrough(
   "bun",
   ["build", "vslsp.ts", "--compile",
    "--define", `VSLSP_VERSION="${version}"`,
-   "--outfile", join(INSTALL_DIR, "vslsp")],
+   "--outfile", cliBinary],
   { failMessage: "Failed to build vslsp" }
 );
+signLocalBinary(cliBinary);
 console.log("  ✓ vslsp deployed");
 
 // ── Done ───────────────────────────────────────────────────────────────────

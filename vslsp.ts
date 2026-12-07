@@ -271,6 +271,16 @@ async function installMapper(language: string): Promise<void> {
   Bun.spawnSync(["chmod", "+x", m.binaryPath]);
   if (osPart === "darwin") {
     Bun.spawnSync(["xattr", "-dr", "com.apple.quarantine", m.binaryPath]);
+    const sign = Bun.spawnSync(["codesign", "--force", "--sign", "-", m.binaryPath], { stderr: "inherit" });
+    if (!sign.success) {
+      console.error(`Failed to sign mapper: ${m.binaryPath}`);
+      process.exit(1);
+    }
+    const verify = Bun.spawnSync(["codesign", "-v", m.binaryPath], { stderr: "inherit" });
+    if (!verify.success) {
+      console.error(`Failed to verify mapper signature: ${m.binaryPath}`);
+      process.exit(1);
+    }
   }
   console.log(`Installed: ${m.binaryPath}`);
 }
