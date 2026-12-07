@@ -222,7 +222,7 @@ jobs:
         run: bun install
 
       - name: Run tests
-        run: bun test --timeout 60000
+        run: bun test ./tests --timeout 60000
 
   release:
     needs: [build-bun, build-csharpmapper, build-rust-mapper, build-ts-mapper, test]
